@@ -1198,6 +1198,7 @@ def create_locator(
 
 from .integration_tools import register_tools as _register_integration_tools
 _register_integration_tools(mcp, get_ableton_connection)
+from .tools_browser import register as _register_browser_tools; _register_browser_tools(mcp)  # noqa: E702
 
 
 @mcp.tool()
