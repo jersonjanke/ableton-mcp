@@ -46,6 +46,23 @@ HOST = os.environ.get("ABLETON_MCP_HOST", "127.0.0.1")
 # A command that never completes must not grow the buffer without bound.
 # Generous enough for a large add_notes_to_clip payload.
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
+# Bytes asked of each recv(). Larger reads mean fewer framing checks for
+# multi-megabyte requests (big note batches).
+RECV_CHUNK_BYTES = 64 * 1024
+
+
+def request_may_be_complete(buffer):
+    """Cheap test that must pass before a received buffer is parsed as JSON.
+
+    Every command is a JSON object, so it can only be complete once its last
+    non-blank byte is "}". Parsing the whole buffer after every recv() made a
+    large request quadratic: a 7 MB note batch spent ~30 s re-parsing partial
+    data on Live's interpreter. A payload that does not start like an object
+    is still parsed on every read, so it gets the usual error reply.
+    """
+    if not bytes(buffer[:32]).lstrip().startswith(b"{"):
+        return True
+    return bytes(buffer[-32:]).rstrip().endswith(b"}")
 
 EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
@@ -123,6 +140,12 @@ INTEGRATION_COMMANDS = {
     "get_mixer_state": ("_cmd_get_mixer_state", False),
     "set_track_mixer": ("_cmd_set_track_mixer", True),
 
+    # Several edits in one round-trip and one undo step; undo history.
+    "batch_commands": ("_cmd_batch_commands", True),
+    "undo": ("_cmd_undo", True),
+    "redo": ("_cmd_redo", True),
+    "get_undo_state": ("_cmd_get_undo_state", False),
+
     # Developer introspection: what this Live build exposes. Never mutates.
     "lom_probe": ("_cmd_lom_probe", False),
     "lom_check_apis": ("_cmd_lom_check_apis", False),
@@ -134,6 +157,9 @@ MAX_PENDING_COMMANDS = 64
 MAX_COMMANDS_PER_TICK = 8
 COMMAND_TIMEOUT = 10.0
 LONG_COMMAND_TIMEOUT = 60.0
+# Commands that get LONG_COMMAND_TIMEOUT: an audio import, and a batch whose
+# verified steps each wait at least one display tick.
+LONG_RUNNING_COMMANDS = ("create_audio_clip", "batch_commands")
 _command_clock = getattr(time, "monotonic", time.time)
 
 
@@ -229,6 +255,47 @@ def apply_changes(changes):
             "rollback_complete": not failures, "rollback_failures": failures,
             "attempted_fields": len(attempted)})
     return {"changed_fields": len(snapshots), "verified": True}
+
+
+# Accepted fields of guarded edits. Shared by the handlers and by the
+# batch_commands preflight, so both refuse exactly the same unknown fields.
+SONG_SETTING_BOOLS = ("metronome", "overdub", "arrangement_overdub", "scale_mode")
+SONG_SETTING_NUMBERS = {"tempo": (20, 999), "groove_amount": (0, 1.31), "swing_amount": (0, 1)}
+SONG_SETTING_INTEGERS = ("signature_numerator", "signature_denominator", "root_note")
+SONG_SETTING_FIELDS = frozenset(SONG_SETTING_BOOLS + tuple(SONG_SETTING_NUMBERS) + SONG_SETTING_INTEGERS)
+MIXER_EDIT_FIELDS = frozenset(("track_index", "track_type", "target_id", "expected_track_name", "volume",
+                               "volume_db", "panning", "sends", "mute", "solo", "arm", "exclusive_solo"))
+DEVICE_PARAMETER_EDIT_FIELDS = frozenset(("track_index", "track_type", "target_id", "expected_track_name",
+                                          "device_path", "device_index", "device_id", "expected_class",
+                                          "parameter_index", "parameter_id", "value", "display_value"))
+STRUCTURE_ACTIONS = frozenset(("create_track", "create_scene", "duplicate_track", "duplicate_scene", "duplicate_clip",
+                               "delete_track", "delete_scene", "delete_clip", "rename_track", "rename_scene", "rename_clip"))
+STRUCTURE_FIELDS = frozenset(("action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index",
+                              "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind",
+                              "name", "clip_length"))
+
+
+def song_setting_value(key, value):
+    """Validate one set_song_settings field without touching Live; return the value to write."""
+    if key in SONG_SETTING_BOOLS:
+        if type(value) is not bool: raise ValueError(key + " must be boolean")
+        return value
+    if key in SONG_SETTING_NUMBERS:
+        return finite_number(value, key, *SONG_SETTING_NUMBERS[key])
+    if key not in SONG_SETTING_INTEGERS:
+        raise ValueError("Unknown or empty song settings; loop/warp and recording writes are not supported here")
+    value = strict_index(value, key)
+    if key == "signature_numerator" and not 1 <= value <= 99: raise ValueError("Numerator must be 1..99")
+    if key == "signature_denominator" and value not in (1,2,4,8,16): raise ValueError("Denominator must be 1,2,4,8 or 16")
+    if key == "root_note" and value > 11: raise ValueError("root_note must be 0..11")
+    return value
+
+
+def structure_category(action):
+    """Safety category of an edit_structure action."""
+    if action.startswith("delete_"):
+        return "delete"
+    return "structure" if action.startswith(("create_", "duplicate_")) else "edit"
 
 
 # Safety categories adapted from PR #155; strict validation and host enforcement.
@@ -503,6 +570,17 @@ def normalize_note_specs(notes):
             "release_velocity": number(i, note, "release_velocity", lo=0, hi=127),
         })
     return result
+
+
+class ValidatedNotes(list):
+    """Note dicts already run through normalize_note_specs, carrying the result.
+
+    Built only by the batch_commands preflight (never from JSON), so the
+    batch's add_notes_to_clip entries are not validated a second time.
+    """
+    def __init__(self, notes, specs):
+        list.__init__(self, notes)
+        self.specs = specs
 
 
 def extended_fields_in(notes):
@@ -854,6 +932,396 @@ def lom_matches_owner(owner, node_kind, obj, live_class):
     return type(obj).__name__ == owner
 
 
+# ── batch_commands: several edits, one round-trip, one undo step ─────────────
+#
+# * Preflight: before any entry runs, every entry must name a batchable
+#   command, pass the current safety policy and have statically valid params
+#   (required/unknown fields, types and ranges, note specs). One failure
+#   rejects the whole batch and nothing executes. Live state (does the slot
+#   hold a clip? is the identity current?) is checked when the entry runs,
+#   because earlier entries may create that state.
+# * Undo: _execute_command opens one undo step around the batch. Entries run
+#   through _execute_command_body, which never opens its own.
+# * Verified writes (set_tempo, set_track_mixer, edit_structure, ...) settle
+#   on a later display tick. They run in order and each is polled exactly as
+#   _advance_operation polls a lone command, while the batch's undo step
+#   stays open; synchronous entries after a settled one run in that tick.
+# * Failure: execution stops at the first failed entry (stop_on_error), and
+#   always after a failure whose rollback is incomplete or whose outcome is
+#   unknown. Completed entries are not rolled back automatically; each entry
+#   keeps its own rollback guarantees and one undo reverts the whole batch.
+
+BATCH_MAX_COMMANDS = 64
+# Notes one batch may validate and write, bounding Live's main-thread time.
+BATCH_MAX_NOTES = 100000
+# Generous; the request deadline (LONG_COMMAND_TIMEOUT) is the real bound.
+BATCH_MAX_TICKS = 4000
+BATCH_TEXT_LIMIT = 256
+BATCH_MESSAGE_LIMIT = 300
+BATCH_SUMMARY_FIELDS = 8
+# MCP tool names that send a differently named Remote Script command.
+BATCH_COMMAND_ALIASES = {"duplicate_to_arrangement": "duplicate_session_clip_to_arrangement"}
+# Failure codes after which the set's state is not known to be clean.
+BATCH_UNCERTAIN_CODES = ("completion_timeout", "ownership_unknown", "delete_unverified",
+                         "rollback_failed", "rollback_incomplete")
+NOTE_EDIT_FIELDS = frozenset(NOTE_DEFAULTS) | frozenset(("pitch", "note_id"))
+# Undo/redo scan clip slots for recording; more tracks than this is refused.
+UNDO_SCAN_MAX_TRACKS = 1024
+
+
+def _batch_index(value, key):
+    strict_index(value, key)
+
+
+def _batch_insert_index(value, key):
+    if isinstance(value, bool) or not isinstance(value, int) or value < -1:
+        raise ValueError(key + " must be an integer >= -1 (-1 appends)")
+
+
+def _batch_text(value, key):
+    if not isinstance(value, str) or len(value) > BATCH_TEXT_LIMIT:
+        raise ValueError("%s must be a string of at most %d characters" % (key, BATCH_TEXT_LIMIT))
+
+
+def _batch_token(value, key):
+    if not isinstance(value, str) or not 1 <= len(value) <= 128:
+        raise ValueError(key + " must be an identity string read from Live")
+
+
+def _batch_bool(value, key):
+    if type(value) is not bool:
+        raise ValueError(key + " must be a JSON boolean")
+
+
+def _batch_number(low=None, high=None):
+    return lambda value, key: finite_number(value, key, low, high)
+
+
+def _batch_choice(*choices):
+    def check(value, key):
+        if not isinstance(value, str) or value not in choices:
+            raise ValueError(key + " must be one of: " + ", ".join(choices))
+    return check
+
+
+def _batch_device_path(value, key):
+    if not isinstance(value, list) or not value or len(value) > 9 or len(value) % 2 == 0:
+        raise ValueError("device_path must be an odd-length list of device/chain indices, at most 9")
+    for item in value:
+        strict_index(item, key)
+
+
+def _batch_volume_db(value, key):
+    if not (isinstance(value, str) and value in ("-inf", "silence")):
+        finite_number(value, key)
+
+
+def _batch_sends(value, key):
+    if not isinstance(value, dict) or len(value) > 64:
+        raise ValueError("sends must be an object with at most 64 indices")
+    for index, level in value.items():
+        if not isinstance(index, str) or not index.isdigit():
+            raise ValueError("Send keys must be decimal indices")
+        finite_number(level, "send")
+
+
+# Static checks by field name; a field means the same in every batchable command.
+BATCH_FIELD_CHECKS = {
+    "track_index": _batch_index, "clip_index": _batch_index, "device_index": _batch_index,
+    "parameter_index": _batch_index, "scene_index": _batch_index, "destination_index": _batch_index,
+    "index": _batch_insert_index,
+    "track_type": _batch_choice("track", "return", "master"),
+    "target_id": _batch_token, "clip_id": _batch_token, "device_id": _batch_token,
+    "parameter_id": _batch_token, "scene_id": _batch_token, "destination_slot_id": _batch_token,
+    "name": _batch_text, "expected_track_name": _batch_text, "expected_class": _batch_text,
+    "display_value": _batch_text,
+    "length": _batch_number(.001, 65536), "clip_length": _batch_number(.001, 65536),
+    "destination_time": _batch_number(0, 1e9), "tempo": _batch_number(20, 999),
+    "value": _batch_number(), "volume": _batch_number(), "panning": _batch_number(),
+    "volume_db": _batch_volume_db, "sends": _batch_sends, "device_path": _batch_device_path,
+    "mute": _batch_bool, "solo": _batch_bool, "arm": _batch_bool, "exclusive_solo": _batch_bool,
+    "kind": _batch_choice("midi", "audio"),
+    "action": _batch_choice(*sorted(STRUCTURE_ACTIONS)),
+    "location": _batch_choice("session", "arrangement"),
+}
+
+
+def _batch_check_add_notes(params):
+    return ValidatedNotes(params["notes"], normalize_note_specs(params["notes"]))
+
+
+def _batch_check_note_edits(params):
+    edits = params["notes"]
+    if not isinstance(edits, list) or not 1 <= len(edits) <= 10000:
+        raise ValueError("notes must contain 1..10000 ID-addressed edits")
+    seen = set()
+    for position, edit in enumerate(edits):
+        try:
+            if not isinstance(edit, dict):
+                raise ValueError("must be an object")
+            note_id = strict_index(edit.get("note_id"), "note_id")
+            if note_id in seen:
+                raise ValueError("duplicate note_id %d" % note_id)
+            seen.add(note_id)
+            if set(edit) - NOTE_EDIT_FIELDS:
+                raise ValueError("unknown note field " + ", ".join(sorted(set(edit) - NOTE_EDIT_FIELDS)))
+            fields = dict((key, value) for key, value in edit.items() if key != "note_id")
+            if not fields:
+                raise ValueError("no changed fields")
+            probe = {"pitch": 0}
+            probe.update(fields)
+            normalize_note_specs([probe])
+        except ValueError as error:
+            raise ValueError("Note edit %d: %s" % (position, str(error).replace("Invalid note at index 0: ", "")))
+    return len(edits)
+
+
+def _batch_check_song_settings(params):
+    if not params:
+        raise ValueError("No song setting requested")
+    for key, value in params.items():
+        song_setting_value(key, value)
+
+
+def _batch_check_mixer(params):
+    if "volume" in params and "volume_db" in params:
+        raise ValueError("Specify volume or volume_db, not both")
+    if params.get("exclusive_solo") and params.get("solo") is not True:
+        raise ValueError("exclusive_solo requires solo=true")
+    if not (set(params) & {"volume", "volume_db", "panning", "mute", "solo", "arm"} or params.get("sends")):
+        raise ValueError("No mixer changes requested")
+
+
+def _batch_check_parameter_value(params):
+    if ("value" in params) == ("display_value" in params):
+        raise ValueError("Give exactly one of value or display_value")
+
+
+# Identity fields each edit_structure action needs (the handler requires them too).
+STRUCTURE_REQUIRED_FIELDS = {
+    "create_track": (), "create_scene": (),
+    "duplicate_track": ("target_id",), "delete_track": ("target_id",), "rename_track": ("target_id", "name"),
+    "duplicate_scene": ("scene_index", "scene_id"), "delete_scene": ("scene_index", "scene_id"),
+    "rename_scene": ("scene_index", "scene_id", "name"),
+    "delete_clip": ("target_id", "clip_index", "clip_id"),
+    "rename_clip": ("target_id", "clip_index", "clip_id", "name"),
+    "duplicate_clip": ("target_id", "clip_index", "clip_id", "destination_index", "destination_slot_id"),
+}
+
+
+def _batch_check_structure(params):
+    missing = [key for key in STRUCTURE_REQUIRED_FIELDS[params["action"]] if key not in params]
+    if missing:
+        raise ValueError("%s requires %s" % (params["action"], ", ".join(missing)))
+
+
+_BATCH_CLIP = ("track_index", "clip_index")
+# command: (required fields, other accepted fields, extra static check).
+# An extra check may return how many notes the entry writes, or the
+# validated notes themselves (ValidatedNotes).
+BATCH_COMMAND_SPECS = {
+    # Synchronous edits: they complete within the tick they run in.
+    "create_midi_track": ((), ("index",), None),
+    "create_audio_track": ((), ("index",), None),
+    "set_track_name": (("track_index", "name"), (), None),
+    "create_clip": (_BATCH_CLIP, ("length",), None),
+    "add_notes_to_clip": (_BATCH_CLIP + ("notes",), (), _batch_check_add_notes),
+    "clear_notes_from_clip": (_BATCH_CLIP, (), None),
+    "set_clip_name": (_BATCH_CLIP + ("name",), (), None),
+    "set_arrangement_clip_name": (_BATCH_CLIP + ("name",), (), None),
+    "delete_clip": (_BATCH_CLIP, (), None),
+    "duplicate_session_clip_to_arrangement": (_BATCH_CLIP + ("destination_time",), (), None),
+    "set_device_parameter": (("track_index", "device_index", "parameter_index", "value"), (), None),
+    # Verified writes: they settle on a later display tick.
+    "set_tempo": (("tempo",), (), None),
+    "set_song_settings": ((), SONG_SETTING_FIELDS, _batch_check_song_settings),
+    "set_track_mixer": (("target_id",), MIXER_EDIT_FIELDS, _batch_check_mixer),
+    "set_device_parameter_value": (("target_id", "device_id", "parameter_index", "parameter_id"),
+                                   DEVICE_PARAMETER_EDIT_FIELDS, _batch_check_parameter_value),
+    "modify_notes": (("target_id", "location", "clip_index", "clip_id", "notes"),
+                     ("track_index", "track_type", "expected_track_name"), _batch_check_note_edits),
+    "edit_structure": (("action",), STRUCTURE_FIELDS, _batch_check_structure),
+}
+
+
+def batch_entry_check(command_type, params):
+    """Validate one batch entry without touching Live; return (params to run, notes it writes)."""
+    required, accepted, extra = BATCH_COMMAND_SPECS[command_type]
+    unknown = set(params) - set(required) - set(accepted)
+    if unknown:
+        raise ValueError("Unknown field(s): " + ", ".join(sorted(unknown)))
+    missing = [key for key in required if key not in params]
+    if missing:
+        raise ValueError("Missing required field(s): " + ", ".join(missing))
+    for key, value in params.items():
+        check = BATCH_FIELD_CHECKS.get(key)
+        if check is not None:
+            check(value, key)
+    result = extra(params) if extra is not None else None
+    if isinstance(result, ValidatedNotes):
+        return dict(params, notes=result), len(result)
+    return params, result or 0
+
+
+def batch_summary(result):
+    """A few scalar fields of a command result: lists become counts, objects are dropped."""
+    out = {}
+    if not isinstance(result, dict):
+        return out
+    for key, value in result.items():
+        if len(out) >= BATCH_SUMMARY_FIELDS:
+            break
+        key = str(key)
+        if value is None or isinstance(value, bool):
+            out[key] = value
+        elif isinstance(value, (int, float)):
+            out[key] = value if _is_finite(value) else None
+        elif isinstance(value, str):
+            out[key] = value[:64]
+        elif isinstance(value, (list, tuple)):
+            out[key + "_count"] = len(value)
+    return out
+
+
+def batch_error(response):
+    """Compact error record of a failed entry, keeping its rollback status."""
+    error = response.get("error") or {}
+    details = error.get("details") or {}
+    out = {"code": error.get("code", "execution_failed"),
+           "message": str(response.get("message", ""))[:BATCH_MESSAGE_LIMIT]}
+    for key in ("rollback_complete", "rollback_requested"):
+        if isinstance(details.get(key), bool):
+            out[key] = details[key]
+    if details.get("cleanup_error"):
+        out["cleanup_error"] = str(details["cleanup_error"])[:BATCH_MESSAGE_LIMIT]
+    return out
+
+
+def index_ranges(indices):
+    """[0, 1, 2, 5] -> '0-2, 5'."""
+    parts, start, previous = [], None, None
+    for index in list(indices) + [None]:
+        if start is not None and (index is None or index != previous + 1):
+            parts.append(str(start) if start == previous else "%d-%d" % (start, previous))
+            start = None
+        if index is not None and start is None:
+            start = index
+        previous = index
+    return ", ".join(parts)
+
+
+class _BatchRun(object):
+    """Runs preflighted batch entries in order inside the request's open undo step.
+
+    advance() executes entries until one must wait for a display tick (a
+    verified write) or the batch ends. The DeferredOperation returned for a
+    waiting batch calls advance() again on later ticks.
+    """
+
+    def __init__(self, script, entries, stop_on_error, grouped):
+        self.script = script
+        self.entries = entries
+        self.stop_on_error = stop_on_error
+        self.grouped = grouped
+        self.records = [None] * len(entries)
+        self.position = 0
+        self.active = None
+        self.stopped = False
+        self.ticks = 0
+        self.started = _command_clock()
+
+    def advance(self):
+        if self.active is not None:
+            self.ticks += 1
+            if not self._settle_active():
+                return _WAIT_FOR_TICK
+        while self.position < len(self.entries) and not self.stopped:
+            index = self.position
+            self.position += 1
+            command_type, params = self.entries[index]
+            response = self.script._execute_command_body({"type": command_type, "params": params})
+            success = response.get("status") == "success"
+            if success and isinstance(response.get("result"), DeferredOperation):
+                self.active = (index, response["result"])
+                return _WAIT_FOR_TICK
+            if success:
+                self._record_ok(index, response.get("result"))
+            else:
+                self._record_error(index, response)
+        return self._finish()
+
+    def _settle_active(self):
+        """Poll the waiting entry once, mirroring _advance_operation; True when it settled."""
+        index, operation = self.active
+        try:
+            result = operation.poll()
+            if result is _WAIT_FOR_TICK:
+                return False
+            self.active = None
+            operation.close()
+            self._record_ok(index, result)
+        except Exception as error:
+            self.active = None
+            response = self.script._command_error_response(self.entries[index][0], error)
+            try:
+                operation.close(failed=True)
+            except Exception as cleanup_error:
+                response["error"]["details"]["cleanup_error"] = str(cleanup_error)
+                response["error"]["details"]["rollback_complete"] = False
+            self._record_error(index, response)
+        return True
+
+    def cleanup(self, failed):
+        """The batch ended early (cancelled, timed out): let a waiting entry restore itself."""
+        if self.active is not None:
+            index, operation = self.active
+            self.active = None
+            operation.close(failed=True)
+
+    def _record_ok(self, index, result):
+        self.records[index] = {"index": index, "type": self.entries[index][0], "status": "ok",
+                               "result": batch_summary(result)}
+
+    def _record_error(self, index, response):
+        error = batch_error(response)
+        self.records[index] = {"index": index, "type": self.entries[index][0], "status": "error", "error": error}
+        if self.stop_on_error or error.get("rollback_complete") is False or error["code"] in BATCH_UNCERTAIN_CODES:
+            self.stopped = True
+
+    def _finish(self):
+        records = [record or {"index": i, "type": self.entries[i][0], "status": "not_run"}
+                   for i, record in enumerate(self.records)]
+        applied = [r["index"] for r in records if r["status"] == "ok"]
+        failed = [r["index"] for r in records if r["status"] == "error"]
+        partial = [i for i in failed if records[i]["error"].get("rollback_complete") is False]
+        if self.grouped and (applied or partial):
+            advice = "One undo reverts this whole batch"
+            if partial:
+                advice += ", including partial changes left by command(s) " + index_ranges(partial)
+        elif applied or partial:
+            advice = "This host did not group the batch into one undo step; inspect the set before undoing"
+        else:
+            advice = "Nothing was changed; do not call undo (it would revert an earlier, unrelated action)"
+        report = {"ok": not failed, "count": len(records), "applied": applied, "failed": failed,
+                  "not_run": [r["index"] for r in records if r["status"] == "not_run"],
+                  "undo_reverts_batch": bool(self.grouped and (applied or partial)), "undo": advice,
+                  "elapsed_ms": round((_command_clock() - self.started) * 1000.0, 1),
+                  "ticks_waited": self.ticks, "results": records}
+        if not failed:
+            return report
+        last = records[failed[-1]]
+        if self.stopped:
+            message = "Batch stopped at command %d (%s): %s" % (last["index"], last["type"], last["error"]["message"])
+            if len(failed) > 1:
+                message += " (earlier failures: %s)" % index_ranges(failed[:-1])
+        else:
+            first = records[failed[0]]
+            message = "Batch finished with %d failed command(s) (%s); first: command %d (%s): %s" % (
+                len(failed), index_ranges(failed), first["index"], first["type"], first["error"]["message"])
+        message += ". Applied: %s. %s." % (index_ranges(applied) or "none", advice)
+        raise CommandFailure("batch_failed", message, report)
+
+
 def create_instance(c_instance):
     """Create and return the AbletonMCP_JJ script instance"""
     return AbletonMCP(c_instance)
@@ -999,13 +1467,15 @@ class AbletonMCP(ControlSurface):
         # code answered that with an error frame pushed into a stream the
         # client was still reading a real response from — desynchronising the
         # connection for good.
-        buffer = b''
+        # A bytearray grows in place; bytes concatenation copied the whole
+        # buffer on every read.
+        buffer = bytearray()
 
         try:
             while self.running:
                 try:
                     # Receive data
-                    data = client.recv(8192)
+                    data = client.recv(RECV_CHUNK_BYTES)
 
                     if not data:
                         # Client disconnected
@@ -1015,10 +1485,13 @@ class AbletonMCP(ControlSurface):
                     buffer += data
 
                     if len(buffer) > MAX_REQUEST_BYTES:
-                        buffer = b''
+                        buffer = bytearray()
                         raise ValueError(
                             "Request exceeded %d bytes without a complete JSON command"
                             % MAX_REQUEST_BYTES)
+
+                    if not request_may_be_complete(buffer):
+                        continue
 
                     try:
                         # Only a fully received command decodes and parses.
@@ -1027,7 +1500,7 @@ class AbletonMCP(ControlSurface):
                     except (ValueError, UnicodeDecodeError):
                         continue
 
-                    buffer = b''  # Clear buffer after successful parse
+                    buffer = bytearray()  # Clear buffer after successful parse
 
                     self.log_message("Received command: " + str(command.get("type", "unknown") if isinstance(command, dict) else "invalid"))
 
@@ -1177,7 +1650,7 @@ class AbletonMCP(ControlSurface):
             return {"status": "error", "message": "Command handoff requires a socket worker"}
         if not isinstance(command, dict):
             return {"status": "error", "message": "Command must be an object"}
-        timeout = LONG_COMMAND_TIMEOUT if command.get("type") == "create_audio_clip" else COMMAND_TIMEOUT
+        timeout = LONG_COMMAND_TIMEOUT if command.get("type") in LONG_RUNNING_COMMANDS else COMMAND_TIMEOUT
         request = _CommandRequest(command, _command_clock() + timeout, client)
         with self._command_lock:
             if self._command_stopped:
@@ -1593,25 +2066,13 @@ class AbletonMCP(ControlSurface):
         return result
 
     def _cmd_set_song_settings(self, params):
-        bools = {"metronome", "overdub", "arrangement_overdub", "scale_mode"}
-        numbers = {"tempo": (20,999), "groove_amount": (0,1.31), "swing_amount": (0,1)}
-        integers = {"signature_numerator", "signature_denominator", "root_note"}
-        if not params or set(params) - bools - set(numbers) - integers:
+        if not params or set(params) - SONG_SETTING_FIELDS:
             raise ValueError("Unknown or empty song settings; loop/warp and recording writes are not supported here")
         changes = []
         for key, value in params.items():
             try: getattr(self._song, key)
             except (AttributeError, RuntimeError): raise ValueError(key + " is unsupported on this host")
-            if key in bools:
-                if type(value) is not bool: raise ValueError(key + " must be boolean")
-            elif key in numbers:
-                value = finite_number(value, key, *numbers[key])
-            else:
-                value = strict_index(value, key)
-                if key == "signature_numerator" and not 1 <= value <= 99: raise ValueError("Numerator must be 1..99")
-                if key == "signature_denominator" and value not in (1,2,4,8,16): raise ValueError("Denominator must be 1,2,4,8 or 16")
-                if key == "root_note" and value > 11: raise ValueError("root_note must be 0..11")
-            changes.append((self._song, key, value))
+            changes.append((self._song, key, song_setting_value(key, value)))
         return self._transaction(changes, lambda: self._cmd_get_transport({}))
 
     def _cmd_jump_to_cue(self, params):
@@ -1948,7 +2409,7 @@ class AbletonMCP(ControlSurface):
         return value
 
     def _cmd_set_device_parameter_value(self, params):
-        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "device_path", "device_index", "device_id", "expected_class", "parameter_index", "parameter_id", "value", "display_value"}:
+        if set(params) - DEVICE_PARAMETER_EDIT_FIELDS:
             raise ValueError("Unknown device edit field")
         track, device, path = self._resolve_device(params, True)
         parameters = device.parameters
@@ -2062,12 +2523,11 @@ class AbletonMCP(ControlSurface):
 
     def _cmd_edit_structure(self, params):
         action = params.get("action")
-        actions = {"create_track", "create_scene", "duplicate_track", "duplicate_scene", "duplicate_clip", "delete_track", "delete_scene", "delete_clip", "rename_track", "rename_scene", "rename_clip"}
-        if action not in actions:
+        if not isinstance(action, str) or action not in STRUCTURE_ACTIONS:
             raise ValueError("Unsupported structural action")
-        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index", "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind", "name", "clip_length"}:
+        if set(params) - STRUCTURE_FIELDS:
             raise ValueError("Unknown structural field")
-        self._check_safety("edit_structure", category="delete" if action.startswith("delete_") else "structure" if action.startswith(("create_", "duplicate_")) else "edit")
+        self._check_safety("edit_structure", category=structure_category(action))
         name = params.get("name")
         if name is not None and (not isinstance(name, str) or len(name) > 256):
             raise ValueError("name must be a string of at most 256 characters")
@@ -2273,8 +2733,7 @@ class AbletonMCP(ControlSurface):
         return self._mixer_record(track, kind, index)
 
     def _cmd_set_track_mixer(self, params):
-        allowed = {"track_index", "track_type", "target_id", "expected_track_name", "volume", "volume_db", "panning", "sends", "mute", "solo", "arm", "exclusive_solo"}
-        if set(params) - allowed:
+        if set(params) - MIXER_EDIT_FIELDS:
             raise ValueError("Unknown mixer fields")
         track, kind, index = self._resolve_track(params, True)
         mixer = track.mixer_device
@@ -2317,6 +2776,154 @@ class AbletonMCP(ControlSurface):
         if not changes:
             raise ValueError("No mixer changes requested")
         return self._transaction(changes, lambda: self._mixer_record(track, kind, index))
+
+
+    # ── Batches and undo history ───────────────────────────────────────────
+
+    def _cmd_batch_commands(self, params):
+        """Run preflighted entries in order; _execute_command wraps them in one undo step."""
+        entries, stop_on_error = self._preflight_batch(params)
+        song = self._song
+        grouped = callable(getattr(song, "begin_undo_step", None)) and callable(getattr(song, "end_undo_step", None))
+        run = _BatchRun(self, entries, stop_on_error, grouped)
+        result = run.advance()
+        if result is _WAIT_FOR_TICK:
+            return DeferredOperation(run.advance, run.cleanup, max_ticks=BATCH_MAX_TICKS)
+        return result
+
+    def _batch_refusal(self, command_type):
+        if command_type in BATCH_COMMAND_SPECS:
+            return None
+        if command_type == "batch_commands":
+            return "batch_commands cannot be nested"
+        if command_type in ("undo", "redo"):
+            return command_type + " cannot run inside a batch; the batch is itself one undo step"
+        if command_type not in SCRIPT_CAPABILITIES:
+            return "Unknown command: " + command_type[:64]
+        if not self._is_mutating_command(command_type):
+            return "Read commands are not batchable; call " + command_type + " on its own"
+        return (command_type + " is not batchable (playback, transport, browser loads, routing "
+                "and audio import run as separate calls)")
+
+    def _preflight_batch(self, params):
+        """Validate every entry before any runs; return ([(type, params)], stop_on_error)."""
+        if set(params) - {"commands", "stop_on_error"}:
+            raise ValueError("batch_commands accepts only commands and stop_on_error")
+        commands = params.get("commands")
+        if not isinstance(commands, list) or not 1 <= len(commands) <= BATCH_MAX_COMMANDS:
+            raise ValueError("commands must be a list of 1..%d entries" % BATCH_MAX_COMMANDS)
+        stop_on_error = params.get("stop_on_error", True)
+        if type(stop_on_error) is not bool:
+            raise ValueError("stop_on_error must be a JSON boolean")
+        entries, errors, notes = [], [], 0
+        for index, entry in enumerate(commands):
+            command_type = entry.get("type") if isinstance(entry, dict) else None
+            try:
+                if not isinstance(entry, dict) or set(entry) - {"type", "params"} or not isinstance(command_type, str):
+                    raise ValueError('Each entry must be {"type": <command>, "params": {...}}')
+                entry_params = entry.get("params", {})
+                if not isinstance(entry_params, dict):
+                    raise ValueError("params must be an object")
+                command_type = BATCH_COMMAND_ALIASES.get(command_type, command_type)
+                refusal = self._batch_refusal(command_type)
+                if refusal:
+                    raise ValueError(refusal)
+                run_params, entry_notes = batch_entry_check(command_type, entry_params)
+                notes += entry_notes
+                category = structure_category(entry_params["action"]) if command_type == "edit_structure" else None
+                self._check_safety(command_type, category)
+                entries.append((command_type, run_params))
+            except Exception as error:
+                # Fail closed: anything unexpected while validating also rejects the batch.
+                errors.append({"index": index, "type": command_type[:64] if isinstance(command_type, str) else None,
+                               "code": getattr(error, "code", "invalid_request"),
+                               "message": str(error)[:BATCH_MESSAGE_LIMIT]})
+        if errors:
+            first = errors[0]
+            more = "" if len(errors) == 1 else " (+%d more invalid command(s))" % (len(errors) - 1)
+            raise CommandFailure("batch_invalid", "Batch rejected before execution; nothing was executed. "
+                                 "Command %d (%s): %s%s" % (first["index"], first["type"], first["message"], more),
+                                 {"executed": 0, "errors": errors})
+        if notes > BATCH_MAX_NOTES:
+            raise CommandFailure("batch_invalid", "Batch writes %d notes; at most %d per batch. Split it; "
+                                 "nothing was executed" % (notes, BATCH_MAX_NOTES), {"executed": 0, "note_count": notes})
+        return entries, stop_on_error
+
+    def _history_state(self):
+        """Undo availability and recording state; unreadable values are null and listed."""
+        song = self._song
+        state, unavailable = {}, {}
+        for key in ("can_undo", "can_redo", "record_mode", "session_record"):
+            try:
+                value = getattr(song, key)
+                if callable(value):
+                    raise TypeError("Song.%s is not a property on this host" % key)
+                state[key] = bool(value)
+            except (AttributeError, RuntimeError, TypeError) as error:
+                state[key] = None
+                unavailable[key] = lom_error_text(error)
+        def slot_recording(slot):
+            try:
+                return bool(slot.is_recording)
+            except AttributeError:  # older hosts: ask the clip being written instead
+                return bool(slot.has_clip and slot.clip.is_recording)
+        try:
+            tracks = list(song.tracks)
+            if len(tracks) > UNDO_SCAN_MAX_TRACKS:
+                raise ValueError("more than %d tracks to scan" % UNDO_SCAN_MAX_TRACKS)
+            recording = []
+            for index, track in enumerate(tracks):
+                slot_index = track.playing_slot_index
+                if isinstance(slot_index, int) and slot_index >= 0:
+                    slots = track.clip_slots
+                    if slot_index < len(slots) and slot_recording(slots[slot_index]):
+                        recording.append(index)
+            state["recording_tracks"] = recording
+        except (AttributeError, RuntimeError, ValueError, IndexError, TypeError) as error:
+            state["recording_tracks"] = None
+            unavailable["recording_tracks"] = lom_error_text(error)
+        flags = (state["record_mode"], state["session_record"],
+                 None if state["recording_tracks"] is None else bool(state["recording_tracks"]))
+        state["recording"] = True if True in flags else None if None in flags else False
+        if unavailable:
+            state["unavailable"] = unavailable
+        return state
+
+    def _cmd_get_undo_state(self, params):
+        if params:
+            raise ValueError("get_undo_state takes no parameters")
+        return self._history_state()
+
+    def _history_step(self, params, kind):
+        """Undo or redo Live's top history entry, refusing while recording or when empty."""
+        if params:
+            raise ValueError(kind + " takes no parameters")
+        state = self._history_state()
+        if state["recording"] is None:
+            raise CommandFailure("recording_state_unknown", "Refusing to %s: Live's recording state could not "
+                                 "be read" % kind, {"unavailable": state.get("unavailable", {})})
+        if state["recording"]:
+            raise CommandFailure("recording_active", "Refusing to %s while Live is recording (Arrangement Record, "
+                                 "Session Record or a recording clip slot); stop recording first" % kind)
+        flag = "can_" + kind
+        if state[flag] is None:
+            raise CommandFailure("unsupported", "Song.%s is unavailable on this host; refusing to %s blindly" % (flag, kind))
+        if not state[flag]:
+            raise CommandFailure("nothing_to_" + kind, "Nothing to %s: Live's %s history is empty" % (kind, kind))
+        getattr(self._song, kind)()
+        opposite = "can_redo" if kind == "undo" else "can_undo"
+        def report():
+            after = self._history_state()
+            return {"action": kind, "can_undo": after["can_undo"], "can_redo": after["can_redo"],
+                    "confirmed": after[opposite] is True}
+        # Read the history back on the next tick, after Live applied the step.
+        return DeferredOperation(report, max_ticks=2)
+
+    def _cmd_undo(self, params):
+        return self._history_step(params, "undo")
+
+    def _cmd_redo(self, params):
+        return self._history_step(params, "redo")
 
 
     # ── Live Object Model probe (developer tooling; read-only) ─────────────
@@ -3034,7 +3641,7 @@ class AbletonMCP(ControlSurface):
             midi_clip_type = self._checked_midi_clip_type_for_write(clip)
 
             # Validate everything first so a bad note leaves the clip untouched.
-            specs = normalize_note_specs(notes)
+            specs = notes.specs if isinstance(notes, ValidatedNotes) else normalize_note_specs(notes)
 
             try:
                 import Live

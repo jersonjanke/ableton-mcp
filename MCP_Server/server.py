@@ -137,7 +137,8 @@ class AbletonConnection:
         # than the default modifying-command budget (e.g. importing/decoding a
         # large audio file). Give them a wider socket timeout so we don't time
         # out before the Remote Script's own queue does.
-        long_running_commands = {"create_audio_clip": 65.0}
+        # A batch's verified entries each wait at least one Live display tick.
+        long_running_commands = {"create_audio_clip": 65.0, "batch_commands": 65.0}
         
         try:
             logger.info(f"Sending command: {command_type} with params: {params}")
