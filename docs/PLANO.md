@@ -640,3 +640,15 @@ verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
   - **Dica:** `search_browser` com nome de device nativo ("Tuner") estoura `time_limit` na
     busca profunda. Com `max_depth: 1` acha na hora (`query:AudioFx#Tuner`).
   - Falta: captura/`analyze_mix` (precisa da SSL) e `organize_plugins` (precisa da regra dele).
+- 30/11/2026, **coleções aplicadas** com a escolha dele:
+  - "Uso frequente" = os 8 do esquema; SChord → Teclas & Orquestra; fantasmas limpos;
+  - rótulos Neural DSP, IK Multimedia, FabFilter e Native Instruments.
+  - **Descoberta:** o `organize_plugins` só gravava o banco, e o Live **desfez as remoções
+    ao abrir**.
+    - A fonte de verdade das coleções dos plugins são os
+      `User Library/Ableton Folder Info/12/<uuid>.xmp` (`ablFR:deviceId` + `ablFR:colors`).
+    - Os rótulos (`Library.cfg`) persistiram.
+  - Corrigido à mão com `xmp_colecoes.py` (`.xmp` + banco, com backup em
+    `%LOCALAPPDATA%/ableton-mcp-jj/backups/xmp-colecoes-20261130-132138`). Conferido na
+    tela depois de reabrir.
+  - Correção no código: worktree `organizar-xmp` (branch `fase-3c-xmp`).
