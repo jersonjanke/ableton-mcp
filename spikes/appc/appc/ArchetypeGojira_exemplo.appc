@@ -1,0 +1,114 @@
+{
+    "id": "application/vnd.ableton.plugin-configuration",
+    "version": "1.0",
+    "device-id": "device:vst3:audiofx:abcdef01-9182-faeb-4e44-53504154474a?n=Archetype%20Gojira",
+    "mpe-enabled": false,
+    "mpe-settings": {
+        "zone-type": 0,
+        "first-note-channel": 1,
+        "last-note-channel": 15
+    },
+    "groups": [
+        {
+            "name": "Default",
+            "parameters": [
+                {
+                    "name": "Input Gain",
+                    "id": 1706566249,
+                    "x-slot": 0,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Output Gain",
+                    "id": 873230368,
+                    "x-slot": 0,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Gate Amount",
+                    "id": 1425402848,
+                    "x-slot": 0,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Pitch Section Active",
+                    "id": 593542758,
+                    "x-slot": 0,
+                    "y-slot": 3
+                },
+                {
+                    "name": "WOW Active",
+                    "id": 1908024719,
+                    "x-slot": 1,
+                    "y-slot": 0
+                },
+                {
+                    "name": "WOW Type",
+                    "id": 1830503427,
+                    "x-slot": 1,
+                    "y-slot": 1
+                },
+                {
+                    "name": "WOW Position",
+                    "id": 2064499058,
+                    "x-slot": 1,
+                    "y-slot": 2
+                },
+                {
+                    "name": "WOW Dry/Wet",
+                    "id": 1790882931,
+                    "x-slot": 1,
+                    "y-slot": 3
+                },
+                {
+                    "name": "OCT Active",
+                    "id": 1114918504,
+                    "x-slot": 2,
+                    "y-slot": 0
+                },
+                {
+                    "name": "OCT Oct 1 Level",
+                    "id": 378590289,
+                    "x-slot": 2,
+                    "y-slot": 1
+                },
+                {
+                    "name": "OCT Oct 2 Level",
+                    "id": 407219440,
+                    "x-slot": 2,
+                    "y-slot": 2
+                },
+                {
+                    "name": "OCT Direct Level",
+                    "id": 1388222201,
+                    "x-slot": 2,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Pedal Section Active",
+                    "id": 1100027551,
+                    "x-slot": 3,
+                    "y-slot": 0
+                },
+                {
+                    "name": "OD Active",
+                    "id": 1394346782,
+                    "x-slot": 3,
+                    "y-slot": 1
+                },
+                {
+                    "name": "OD Dist",
+                    "id": 1389239838,
+                    "x-slot": 3,
+                    "y-slot": 2
+                },
+                {
+                    "name": "OD Tone",
+                    "id": 965155722,
+                    "x-slot": 3,
+                    "y-slot": 3
+                }
+            ]
+        }
+    ]
+}

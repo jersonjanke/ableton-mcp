@@ -1,0 +1,330 @@
+{
+    "id": "application/vnd.ableton.plugin-configuration",
+    "version": "1.0",
+    "device-id": "device:vst3:instr:41727475-4156-4953-5069-613350726f63?n=Piano%20V3",
+    "mpe-enabled": false,
+    "mpe-settings": {
+        "zone-type": 0,
+        "first-note-channel": 1,
+        "last-note-channel": 15
+    },
+    "groups": [
+        {
+            "name": "Default",
+            "parameters": [
+                {
+                    "name": "Brightness",
+                    "id": 50,
+                    "x-slot": 0,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Timbre",
+                    "id": 51,
+                    "x-slot": 0,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Dynamics",
+                    "id": 52,
+                    "x-slot": 0,
+                    "y-slot": 2
+                },
+                {
+                    "name": "St. Width",
+                    "id": 53,
+                    "x-slot": 0,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Hammer Hardness",
+                    "id": 5,
+                    "x-slot": 1,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Lid Position",
+                    "id": 12,
+                    "x-slot": 1,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Ambient Mics",
+                    "id": 19,
+                    "x-slot": 1,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Reverb Dry/Wet",
+                    "id": 40,
+                    "x-slot": 1,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Release Time",
+                    "id": 11,
+                    "x-slot": 2,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Hammer Noise",
+                    "id": 6,
+                    "x-slot": 2,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Low Shelf Gain",
+                    "id": 22,
+                    "x-slot": 2,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Presence Gain",
+                    "id": 25,
+                    "x-slot": 2,
+                    "y-slot": 3
+                },
+                {
+                    "name": "High Shelf Gain",
+                    "id": 28,
+                    "x-slot": 3,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Reverb Room Size",
+                    "id": 42,
+                    "x-slot": 3,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Reverb Room",
+                    "id": 44,
+                    "x-slot": 3,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Master Volume",
+                    "id": 20,
+                    "x-slot": 3,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Soft Pedal",
+                    "id": 15,
+                    "x-slot": 4,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Sympathetic Resonance",
+                    "id": 16,
+                    "x-slot": 4,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Age",
+                    "id": 17,
+                    "x-slot": 4,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Stereo Width",
+                    "id": 18,
+                    "x-slot": 4,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Stretch Tuning",
+                    "id": 3,
+                    "x-slot": 5,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Sostenuto Pedal",
+                    "id": 14,
+                    "x-slot": 5,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Low Shelf Freq",
+                    "id": 21,
+                    "x-slot": 5,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Key Release Noise",
+                    "id": 9,
+                    "x-slot": 5,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Low Shelf Curve",
+                    "id": 23,
+                    "x-slot": 6,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Bell Freq",
+                    "id": 24,
+                    "x-slot": 6,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Pedal Noise",
+                    "id": 10,
+                    "x-slot": 6,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Bell Width",
+                    "id": 26,
+                    "x-slot": 6,
+                    "y-slot": 3
+                },
+                {
+                    "name": "High Shelf Freq",
+                    "id": 27,
+                    "x-slot": 7,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Hammer Position",
+                    "id": 7,
+                    "x-slot": 7,
+                    "y-slot": 1
+                },
+                {
+                    "name": "High Shelf Curve",
+                    "id": 29,
+                    "x-slot": 7,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Equalizer Bypass",
+                    "id": 30,
+                    "x-slot": 7,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Comp Threshold",
+                    "id": 31,
+                    "x-slot": 8,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Comp Attack",
+                    "id": 32,
+                    "x-slot": 8,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Comp Release",
+                    "id": 33,
+                    "x-slot": 8,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Comp Ratio",
+                    "id": 34,
+                    "x-slot": 8,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Comp Make Up gain",
+                    "id": 35,
+                    "x-slot": 9,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Compressor Bypass",
+                    "id": 36,
+                    "x-slot": 9,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Harmonics",
+                    "id": 37,
+                    "x-slot": 9,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Drive",
+                    "id": 38,
+                    "x-slot": 9,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Disto Bypass",
+                    "id": 39,
+                    "x-slot": 10,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Soundboard Resonance",
+                    "id": 8,
+                    "x-slot": 10,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Reverb Pre-Delay",
+                    "id": 41,
+                    "x-slot": 10,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Dynamics",
+                    "id": 4,
+                    "x-slot": 10,
+                    "y-slot": 3
+                },
+                {
+                    "name": "Reverb Decay Start",
+                    "id": 43,
+                    "x-slot": 11,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Sustain Pedal",
+                    "id": 13,
+                    "x-slot": 11,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Reverb Bypass",
+                    "id": 45,
+                    "x-slot": 11,
+                    "y-slot": 2
+                },
+                {
+                    "name": "Duplex Scale Resonance",
+                    "id": 46,
+                    "x-slot": 11,
+                    "y-slot": 3
+                },
+                {
+                    "name": "String Tension",
+                    "id": 0,
+                    "x-slot": 12,
+                    "y-slot": 0
+                },
+                {
+                    "name": "Pitch Transpose",
+                    "id": 1,
+                    "x-slot": 12,
+                    "y-slot": 1
+                },
+                {
+                    "name": "Unison Detune",
+                    "id": 2,
+                    "x-slot": 12,
+                    "y-slot": 2
+                },
+                {
+                    "name": "FX Section On/Off",
+                    "id": 54,
+                    "x-slot": 12,
+                    "y-slot": 3
+                }
+            ]
+        }
+    ]
+}
