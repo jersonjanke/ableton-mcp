@@ -219,7 +219,7 @@ Ler antes o PR #143, que já faz isso.
 Lista tirada do uso real (skill + memória). Antes de escrever do zero, avaliar o
 **PR #155** (cobre a maior parte, mas exige 12.3+ em alguns pontos) e o #156.
 
-- [ ] **2.1 `batch_commands`** (M): vários comandos numa ida e volta, **um** passo de
+- [~] **2.1 `batch_commands`** (M). **Teste real em 30/11:** o lote funcionou (0,43 s para faixa + clip + 500 notas + nome), mas gerou **2 passos de undo**: o Live fecha o passo de undo na virada do tick. Correção (tudo num tick só) no worktree `batch-undo-fix` (722 ✓); falta repetir no Live.: vários comandos numa ida e volta, **um** passo de
   undo, com rollback se um falhar no preflight. Notas de vários clips num só batch (D7).
 - [ ] **2.2 Mixer completo** (P): conferir se `set_track_mixer` aceita send em dB (D12).
   Se não aceitar, adicionar `send_db`. Também `set_device_enabled` como atalho para o
@@ -341,7 +341,10 @@ conferidos em 30/11/2026:
     `validate_appc.py`).
   - Não testado: pasta do fabricante para quem não é Arturia; se o Live lê `.appc` novo
     sem reiniciar.
-- [ ] **3B.3 Configure sem tela: gerar `Default.appc`** (M)
+- [x] **3B.3 Configure sem tela: gerar `Default.appc`** (M). **Testado no Live em 30/11:**
+  - O Gojira com 16 knobs (RUST e HOT em 2 bancos) foi gravado em `VST3s/Neural DSP/Archetype Gojira/Default.appc`.
+  - Uma instância nova mostrou os 16 **sem reiniciar o Live**, o que confirma a pasta do fabricante para quem não é Arturia.
+  - O Live acrescentou um "Cab Type" temporário, que o plugin mexe ao carregar.
   - O formato é JSON. Falta descobrir **nome e ID de cada parâmetro** do VST3 fora do Live.
   - Spike: carregar o plugin num host Python (`pedalboard`, que usa JUCE, cujo
     parâmetro hospedado de VST3 tem o ID) e listar nomes e IDs.
@@ -619,3 +622,15 @@ verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
   - **Pendente:** desfazer as 3 mudanças de teste (ou ele mantém o Acid V); commit e
     instalação da onda 2 (`integracao-onda-2`: batch/undo + configure_plugin, 709 ✓,
     script `1.9.0+jj.2`).
+- 30/11/2026, **onda 3 integrada**: `main` = `45d870d`, no GitHub, 914 ✓ / 2 pulados.
+  Script `1.9.0+jj.3` instalado, mas só entra quando o Live reabrir.
+  - **1.1 captura** (`capture_audio`, `analyze_mix`, `compare_to_reference`): falta o
+    teste no Live, que precisa da SSL.
+  - **3.3** `move_device` / `position` / `delete_device`: com checagem imediata na mesma
+    chamada, para o lote parar limpo.
+  - **2.1** lote num tick só (correção do teste real).
+  - **3C.3/3C.4** `organize_plugins` e rótulos: aplicar só com o Live e o Ableton Index
+    fechados, depois de ele escolher o spec.
+  - Integração: um conflito de texto (`integration_tools`) e um de lógica (testes do
+    device × lote novo), corrigido pelo agente do device. O lote é recusado durante a
+    captura, porque conta como escrita.
