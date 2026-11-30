@@ -150,6 +150,9 @@ class AbletonConnection:
             # Set timeout based on command type
             if command_type in long_running_commands:
                 timeout = long_running_commands[command_type]
+            elif command_type in ("load_browser_item", "load_instrument_or_effect") and (params or {}).get("position") is not None:
+                # A load that also moves the new device may wait for a slow plug-in to appear.
+                timeout = 65.0
             else:
                 timeout = 15.0 if is_modifying_command else 10.0
             self.sock.settimeout(timeout)
@@ -787,21 +790,28 @@ def set_tempo(ctx: Context, tempo: float) -> str:
 
 
 @mcp.tool()
-def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
+def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, position: int = None) -> str:
     """
     Load an instrument or effect onto a track using its URI.
 
     Parameters:
     - track_index: The index of the track to load the instrument on
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116')
+    - position: Optional final index of the new device in the track's chain (0 = first), e.g. a Tuner
+      before the amp. The device loads where Live puts it (the end of the chain), is found by identity
+      and moved there. If it cannot be moved (Live keeps MIDI effects before the instrument and audio
+      effects after it) or a slow plug-in has not appeared yet, it stays where it loaded and the reply
+      says so; nothing is deleted. Without position the device lands at the end, as before.
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("load_browser_item", {
-            "track_index": track_index,
-            "item_uri": uri
-        })
-        
+        params = {"track_index": track_index, "item_uri": uri}
+        if position is not None:
+            params["position"] = position
+        result = ableton.send_command("load_browser_item", params)
+        if position is not None:
+            return _format_positioned_load(result, uri, track_index, position)
+
         # Check if the instrument was loaded successfully
         if result.get("loaded", False):
             new_devices = result.get("new_devices", [])
@@ -815,6 +825,22 @@ def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
     except Exception as e:
         logger.error(f"Error loading instrument by URI: {str(e)}")
         return f"Error loading instrument by URI: {str(e)}"
+
+
+def _format_positioned_load(result, uri: str, track_index: int, position: int) -> str:
+    """Reply of a load with a position: where the device ended up, plus the chain."""
+    chain = ", ".join(f"{d.get('position')}: {d.get('name')}" for d in result.get("devices") or [])
+    chain_text = f" Chain now: {chain}." if chain else ""
+    if result.get("move_pending"):
+        return (f"Load of '{uri}' requested on track {track_index}, but the new device has not appeared yet, "
+                f"so it was not moved to position {position} yet. {result.get('note', '')}{chain_text}")
+    names = ", ".join(result.get("new_devices") or []) or "the new device"
+    if result.get("positioned"):
+        return (f"Loaded {names} on track {track_index} at position {position} "
+                f"(device_id {result.get('device_id')}).{chain_text}")
+    reason = str(result.get("move_error") or result.get("note") or "unknown reason").rstrip(".")
+    return (f"Loaded {names} on track {track_index}, but it was not moved to position {position}: "
+            f"{reason}.{chain_text}")
 
 @mcp.tool()
 def fire_clip(ctx: Context, track_index: int, clip_index: int) -> str:

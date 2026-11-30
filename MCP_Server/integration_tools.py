@@ -21,6 +21,8 @@ TOOL_DESCRIPTIONS = {
     "set_rack_chain": (True, "Guarded rack chain controls. params: track_index,track_type,target_id,device_path,device_id,chain_index,chain_id and mute/solo booleans or volume/panning values."),
     "get_simpler": (False, "Read supported Simpler controls. params: track_index,track_type,device_path. Other device classes are rejected."),
     "edit_simpler": (True, "Guarded Simpler control edit. params: track_index,track_type,target_id,device_path,device_id and voices (1..32), retrigger (boolean), playback_mode (0..2). Sample replacement/warp editing is deferred."),
+    "move_device": (True, "Guarded move of a top-level device to a position in its own track's chain (e.g. Tuner before the amp). params: track_index, track_type (track|return|master), target_id (track) and device_id from get_device_chain, device_path [i] or device_index, position (final index, 0 = first .. chain length - 1), optional expected_class/expected_track_name. Uses Song.move_device and checks the final index by identity on the next tick; if Live puts the device elsewhere (it keeps MIDI effects before the instrument and audio effects after it) the device is moved back and the call fails. Returns the new chain (position, name, class_name, device_id). Moving inside, into or out of racks is refused. To load a device straight at a position use load_instrument_or_effect with position."),
+    "delete_device": (True, "Guarded device removal. params: track_index, track_type (track|return|master), target_id and device_id from get_device_chain, device_path (or device_index), optional expected_class. Removes exactly one device, also inside rack chains, verifies it is gone on the next tick and returns the remaining devices of that chain. Deletion is disabled by default (safety policy category delete)."),
     "get_structure": (False, "Read bounded tracks/scenes with stable target IDs. params: limit (1..128). Read slot/clip identities using get_target_identity."),
     "edit_structure": (True, "Guarded structural edit. params.action: create_track/create_scene/duplicate_track/duplicate_scene/duplicate_clip/delete_track/delete_scene/delete_clip/rename_track/rename_scene/rename_clip. Track edits need track_index,target_id; scene edits scene_index,scene_id; clip edits also clip_index,clip_id. duplicate_clip also requires destination_index,destination_slot_id for an empty slot. Creation appends only; create_track accepts kind midi|audio, optional name and MIDI clip_length. Deletion is disabled by default. No arbitrary LOM properties."),
     "get_track_routing": (False, "Read current/available audio or MIDI routing names. params: track_index, track_type. Unsupported routes are reported explicitly."),
@@ -45,7 +47,8 @@ HISTORY_TOOL_DESCRIPTIONS = {
         "set_track_name, create_clip, add_notes_to_clip, clear_notes_from_clip, set_clip_name, "
         "set_arrangement_clip_name, delete_clip, duplicate_session_clip_to_arrangement (alias "
         "duplicate_to_arrangement), set_device_parameter; verified on a later tick: set_tempo, set_song_settings, "
-        "set_track_mixer, set_device_parameter_value, modify_notes, edit_structure. Indices and identities are "
+        "set_track_mixer, set_device_parameter_value, modify_notes, edit_structure, move_device, delete_device. "
+        "Indices and identities are "
         "required explicitly (no track_index defaults). Not batchable: reads, playback/transport, browser loads, "
         "routing, audio import, undo/redo, nested batches. Before anything runs every entry is checked "
         "(known command, safety policy, field types/ranges, note specs; at most 100000 notes per batch); one "

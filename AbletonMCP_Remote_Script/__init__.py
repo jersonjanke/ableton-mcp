@@ -132,6 +132,8 @@ INTEGRATION_COMMANDS = {
     "set_rack_chain": ("_cmd_set_rack_chain", True),
     "get_simpler": ("_cmd_get_simpler", False),
     "edit_simpler": ("_cmd_edit_simpler", True),
+    "move_device": ("_cmd_move_device", True),
+    "delete_device": ("_cmd_delete_device", True),
 
     "get_structure": ("_cmd_get_structure", False),
     "edit_structure": ("_cmd_edit_structure", True),
@@ -273,6 +275,29 @@ STRUCTURE_ACTIONS = frozenset(("create_track", "create_scene", "duplicate_track"
 STRUCTURE_FIELDS = frozenset(("action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index",
                               "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind",
                               "name", "clip_length"))
+# Device selector of guarded device edits; device_path alternates device/chain indices.
+DEVICE_SELECTOR_FIELDS = frozenset(("track_index", "track_type", "target_id", "expected_track_name",
+                                    "device_path", "device_index", "device_id", "expected_class"))
+MOVE_DEVICE_FIELDS = DEVICE_SELECTOR_FIELDS | frozenset(("position",))
+RACK_MOVE_REFUSAL = ("move_device only reorders the top-level devices of one track; moving devices inside, "
+                     "into or out of racks is not supported")
+MOVE_ORDER_HINT = " (Live keeps MIDI effects before the instrument and audio effects after it)"
+# Browser loads that accept an optional final chain position for the new device.
+POSITIONED_LOAD_COMMANDS = ("load_browser_item", "load_instrument_or_effect")
+# Display ticks a positioned load waits for its new device to appear. A slow
+# plug-in can show up well after load_item returns; past this bound the load is
+# reported as not moved yet instead of failing.
+LOAD_POSITION_WAIT_TICKS = 100
+
+
+def command_timeout(command):
+    """Seconds a request may take. A browser load that also moves the new device
+    (position given) may wait for a slow plug-in, so it gets the long budget."""
+    kind = command.get("type")
+    params = command.get("params")
+    positioned = (kind in POSITIONED_LOAD_COMMANDS and isinstance(params, dict)
+                  and params.get("position") is not None)
+    return LONG_COMMAND_TIMEOUT if kind in LONG_RUNNING_COMMANDS or positioned else COMMAND_TIMEOUT
 
 
 def song_setting_value(key, value):
@@ -1029,6 +1054,7 @@ def _batch_sends(value, key):
 BATCH_FIELD_CHECKS = {
     "track_index": _batch_index, "clip_index": _batch_index, "device_index": _batch_index,
     "parameter_index": _batch_index, "scene_index": _batch_index, "destination_index": _batch_index,
+    "position": _batch_index,
     "index": _batch_insert_index,
     "track_type": _batch_choice("track", "return", "master"),
     "target_id": _batch_token, "clip_id": _batch_token, "device_id": _batch_token,
@@ -1097,6 +1123,11 @@ def _batch_check_parameter_value(params):
         raise ValueError("Give exactly one of value or display_value")
 
 
+def _batch_check_move_device(params):
+    if len(params.get("device_path", [0])) > 1:
+        raise ValueError(RACK_MOVE_REFUSAL)
+
+
 # Identity fields each edit_structure action needs (the handler requires them too).
 STRUCTURE_REQUIRED_FIELDS = {
     "create_track": (), "create_scene": (),
@@ -1141,6 +1172,8 @@ BATCH_COMMAND_SPECS = {
     "modify_notes": (("target_id", "location", "clip_index", "clip_id", "notes"),
                      ("track_index", "track_type", "expected_track_name"), _batch_check_note_edits),
     "edit_structure": (("action",), STRUCTURE_FIELDS, _batch_check_structure),
+    "move_device": (("target_id", "device_id", "position"), MOVE_DEVICE_FIELDS, _batch_check_move_device),
+    "delete_device": (("target_id", "device_id"), DEVICE_SELECTOR_FIELDS, None),
 }
 
 
@@ -1650,7 +1683,7 @@ class AbletonMCP(ControlSurface):
             return {"status": "error", "message": "Command handoff requires a socket worker"}
         if not isinstance(command, dict):
             return {"status": "error", "message": "Command must be an object"}
-        timeout = LONG_COMMAND_TIMEOUT if command.get("type") in LONG_RUNNING_COMMANDS else COMMAND_TIMEOUT
+        timeout = command_timeout(command)
         request = _CommandRequest(command, _command_clock() + timeout, client)
         with self._command_lock:
             if self._command_stopped:
@@ -1838,11 +1871,11 @@ class AbletonMCP(ControlSurface):
             elif command_type == "load_instrument_or_effect":
                 track_index = params.get("track_index", 0)
                 uri = params.get("uri", "")
-                response["result"] = self._load_instrument_or_effect(track_index, uri)
+                response["result"] = self._load_instrument_or_effect(track_index, uri, params.get("position"))
             elif command_type == "load_browser_item":
                 track_index = params.get("track_index", 0)
                 item_uri = params.get("item_uri", "")
-                response["result"] = self._load_browser_item(track_index, item_uri)
+                response["result"] = self._load_browser_item(track_index, item_uri, params.get("position"))
             # ── Arrangement view commands ──────────────────────────────
             elif command_type == "switch_to_arrangement_view":
                 response["result"] = self._switch_to_arrangement_view()
@@ -2476,6 +2509,161 @@ class AbletonMCP(ControlSurface):
             changes.append((dev, "retrigger", params["retrigger"]))
         if not changes: raise ValueError("No Simpler change requested")
         return self._transaction(changes, lambda: self._cmd_get_simpler(params))
+
+    # ── Device order: move to a chain position, guarded delete ──────────────
+
+    def _device_position(self, holder, device):
+        """Index of `device` in holder.devices by identity; None when absent or ambiguous."""
+        matches = [i for i, current in enumerate(holder.devices) if same_live_object(current, device)]
+        return matches[0] if len(matches) == 1 else None
+
+    def _chain_positions(self, holder):
+        """Compact listing of a track's (or rack chain's) devices, in chain order."""
+        return [{"position": i, "name": str(d.name), "class_name": str(getattr(d, "class_name", "")),
+                 "device_id": self._identity_for(d)} for i, d in enumerate(list(holder.devices)[:128])]
+
+    def _require_move_device(self):
+        if not callable(getattr(self._song, "move_device", None)):
+            raise CommandFailure("unsupported", "Song.move_device is unavailable on this Live version; "
+                                 "devices cannot be reordered here")
+
+    def _device_move_step(self, track, device, position):
+        """Start moving a top-level device of `track` to the final index `position`.
+
+        Returns (step, cancel). step() answers _WAIT_FOR_TICK until the result has
+        been read back by identity on a later tick, then an outcome dict: moved /
+        unchanged, or code + error + rollback_complete. cancel(failed) puts an
+        unsettled device back where it was (request cancelled or timed out).
+
+        Song.move_device takes an insertion slot of the current chain (0 = before
+        the first device, len = after the last), so a move to the right needs the
+        final index + 1; Live's own Push2 script moves right with index + 2 and left
+        with index - 1. Live may use another slot when the requested one breaks the
+        device-type order; a device that lands anywhere else than asked is moved
+        back to where it was.
+        """
+        origin = self._device_position(track, device)
+        if origin is None:
+            raise CommandFailure("stale_target", "Device is no longer a top-level device of this track")
+        state = {"phase": "verify", "waits": 0, "error": None, "settled": False}
+
+        def issue(final):
+            current = self._device_position(track, device)
+            if current is None:
+                raise ValueError("the device left the track")
+            self._song.move_device(device, track, final + 1 if final > current else final)
+
+        def outcome(**fields):
+            state["settled"] = True
+            fields["from_position"] = origin
+            return fields
+
+        def restored(current):
+            back = current == origin
+            message = state["error"] + ("; the device is at position %d, where it started" % origin if back else
+                                        "; it could not be put back at position %d, inspect the chain" % origin)
+            return outcome(moved=False, code="move_failed", error=message, rollback_complete=back, position=current)
+
+        def step():
+            current = self._device_position(track, device)
+            if state["phase"] == "restore":
+                return restored(current)
+            if current == position:
+                return outcome(moved=True, position=position)
+            if current == origin and state["waits"] < 1:
+                state["waits"] += 1  # one extra tick in case the host updates late
+                return _WAIT_FOR_TICK
+            if current == origin:
+                return outcome(moved=False, code="move_refused", rollback_complete=True, position=origin,
+                               error="Live kept the device at position %d instead of %d%s; nothing changed"
+                               % (origin, position, MOVE_ORDER_HINT))
+            if current is None:
+                return outcome(moved=False, code="move_unverified", rollback_complete=False, position=None,
+                               error="The device is no longer a top-level device of this track; inspect the chain")
+            state["error"] = "Live placed the device at position %d instead of %d%s" % (current, position, MOVE_ORDER_HINT)
+            try:
+                issue(origin)
+            except Exception as error:
+                return outcome(moved=False, code="move_failed", rollback_complete=False, position=current,
+                               error=state["error"] + "; moving it back failed: " + lom_error_text(error))
+            state["phase"] = "restore"
+            return _WAIT_FOR_TICK
+
+        def cancel(failed_request):
+            if failed_request and not state["settled"]:
+                current = self._device_position(track, device)
+                if current is not None and current != origin:
+                    issue(origin)
+
+        if origin == position:
+            return (lambda: outcome(moved=False, unchanged=True, position=origin)), cancel
+        try:
+            issue(position)
+        except Exception as error:
+            # Read back on the next tick whether the device is still where it was.
+            state["error"] = "Live refused the move: " + lom_error_text(error)
+            state["phase"] = "restore"
+        return step, cancel
+
+    def _cmd_move_device(self, params):
+        """Move one top-level device to a final index of its own track's chain."""
+        unknown = set(params) - MOVE_DEVICE_FIELDS
+        if unknown:
+            raise ValueError("Unknown move_device field(s): " + ", ".join(sorted(unknown)))
+        path = params.get("device_path")
+        if isinstance(path, list) and len(path) > 1:
+            raise CommandFailure("unsupported", RACK_MOVE_REFUSAL)
+        if "position" not in params:
+            raise ValueError("position is required: the device's final index in the track's chain (0 = first)")
+        position = strict_index(params["position"], "position")
+        track, device, path = self._resolve_device(params, True)
+        count = len(track.devices)
+        if position >= count:
+            raise IndexError("position %d is out of range: the chain has %d device(s), so use 0..%d"
+                             % (position, count, count - 1))
+        self._require_move_device()
+        step, cancel = self._device_move_step(track, device, position)
+
+        def finish():
+            result = step()
+            if result is _WAIT_FOR_TICK:
+                return result
+            if result.get("code"):
+                raise CommandFailure(result["code"], result["error"], {
+                    "rollback_complete": result["rollback_complete"], "position": result["position"],
+                    "from_position": result["from_position"], "devices": self._chain_positions(track)})
+            return {"moved": result["moved"], "position": result["position"],
+                    "from_position": result["from_position"], "device_name": str(device.name),
+                    "device_id": self._identity_for(device), "track_index": params.get("track_index", 0),
+                    "track_type": params.get("track_type", "track"), "target_id": self._identity_for(track),
+                    "devices": self._chain_positions(track)}
+        return DeferredOperation(finish, cancel, max_ticks=4)
+
+    def _cmd_delete_device(self, params):
+        """Remove one identified device, also inside rack chains.
+
+        Adapted from upstream PR #156 ("Add guarded delete_device", dowagercode,
+        MIT). Deletion runs under the delete safety category, off by default.
+        """
+        unknown = set(params) - DEVICE_SELECTOR_FIELDS
+        if unknown:
+            raise ValueError("Unknown delete_device field(s): " + ", ".join(sorted(unknown)))
+        track, device, path = self._resolve_device(params, True)
+        parent = track
+        for offset in range(1, len(path), 2):
+            parent = parent.devices[path[offset - 1]].chains[path[offset]]
+        delete = getattr(parent, "delete_device", None)
+        if not callable(delete):
+            raise CommandFailure("unsupported", "This Live version cannot delete devices here")
+        name = str(device.name)
+        delete(path[-1])
+
+        def deleted():
+            if any(same_live_object(device, current) for current in parent.devices):
+                raise CommandFailure("delete_unverified", "Device deletion not observed; do not automatically retry")
+            return {"deleted": True, "device_name": name, "device_path": path,
+                    "devices": self._chain_positions(parent)}
+        return DeferredOperation(deleted)
 
 
     def _cmd_get_structure(self, params):
@@ -4111,7 +4299,7 @@ class AbletonMCP(ControlSurface):
     
     
     
-    def _load_instrument_or_effect(self, track_index, uri):
+    def _load_instrument_or_effect(self, track_index, uri, position=None):
         """Load an instrument or effect onto a track by its browser URI.
 
         The command dispatcher above calls this method, but it was never
@@ -4121,9 +4309,11 @@ class AbletonMCP(ControlSurface):
         _load_browser_item does, so delegate to it; the only difference is the
         parameter name the MCP server uses ("uri" vs "item_uri").
         """
-        return self._load_browser_item(track_index, uri)
+        return self._load_browser_item(track_index, uri, position)
 
-    def _load_browser_item(self, track_index, item_uri):
+    def _load_browser_item(self, track_index, item_uri, position=None):
+        """Load a browser item onto a track; with `position`, then move the new
+        device to that final index of the chain (see _positioned_load_step)."""
         strict_index(track_index, "track_index", len(self._song.tracks))
         track = self._song.tracks[track_index]
         app = self.application()
@@ -4133,6 +4323,13 @@ class AbletonMCP(ControlSurface):
         before = list(track.devices)
         if len(before) > 128:
             raise ValueError("Device chain exceeds completion-check bound")
+        if position is not None:
+            # Checked before anything loads: one new device can end at 0..len(before).
+            position = strict_index(position, "position")
+            if position > len(before):
+                raise IndexError("position %d is out of range: after loading, the chain has %d device(s), "
+                                 "so use 0..%d" % (position, len(before) + 1, len(before)))
+            self._require_move_device()
         def fingerprint(devices):
             return [tuple(float(p.value) for p in list(d.parameters)[:256]) for d in devices]
         old_values = fingerprint(before)
@@ -4157,8 +4354,81 @@ class AbletonMCP(ControlSurface):
         except Exception:
             cleanup(True)
             raise
+        if position is not None:
+            positioned, cancel_move = self._positioned_load_step(track, before, item, item_uri, position)
+            def positioned_cleanup(failed):
+                try:
+                    cancel_move(failed)
+                finally:
+                    cleanup(failed)
+            return DeferredOperation(positioned, positioned_cleanup, max_ticks=LOAD_POSITION_WAIT_TICKS + 4)
         # No change is not proof of completion (including identical preset reload).
         return DeferredOperation(step, cleanup, max_ticks=50)
+
+    def _positioned_load_step(self, track, before, item, item_uri, position):
+        """Step of a load with a position: find the new device, then move it.
+
+        The item loads where Live puts it, as without a position (the end of the
+        chain). The new device is the one whose identity was not in `before`; it is
+        moved with _device_move_step. The load itself always stands and nothing is
+        deleted: a device that does not appear within LOAD_POSITION_WAIT_TICKS (slow
+        plug-in), several new devices, or a move Live does not complete are reported
+        with moved=false instead of an error. Returns (step, cancel).
+        """
+        state = {"waited": 0, "device": None, "move": None, "cancel": None}
+
+        def report(**fields):
+            result = {"loaded": True, "settled": True, "item_name": item.name, "track_name": track.name,
+                      "uri": item_uri, "position_requested": position, "moved": False, "positioned": False}
+            result.update(fields)
+            return result
+
+        def step():
+            if not any(same_live_object(track, current) for current in self._song.tracks):
+                raise CommandFailure("stale_target", "Load target disappeared")
+            if state["move"] is None:
+                fresh = [d for d in track.devices if not any(same_live_object(d, old) for old in before)]
+                if not fresh:
+                    state["waited"] += 1
+                    if state["waited"] < LOAD_POSITION_WAIT_TICKS:
+                        return _WAIT_FOR_TICK
+                    return report(loaded=None, settled=False, move_pending=True, new_devices=[],
+                                  devices=self._chain_positions(track),
+                                  note="Load requested, but no new device appeared within %d display ticks "
+                                       "(a slow plug-in may still be loading), so nothing was moved yet. When "
+                                       "get_device_chain shows the device (normally at the end of the chain), "
+                                       "call move_device with its device_id." % LOAD_POSITION_WAIT_TICKS)
+                names = [str(d.name) for d in fresh]
+                if len(fresh) > 1:
+                    return report(new_devices=names, devices=self._chain_positions(track),
+                                  note="Several new devices appeared, so none was moved; move the right one "
+                                       "with move_device.")
+                device = state["device"] = fresh[0]
+                count = len(track.devices)
+                if position >= count:
+                    return report(new_devices=names, device_id=self._identity_for(device),
+                                  position=self._device_position(track, device), devices=self._chain_positions(track),
+                                  note="Not moved: after loading the chain has %d device(s), so position %d does "
+                                       "not exist (the load replaced a device?)." % (count, position))
+                state["move"], state["cancel"] = self._device_move_step(track, device, position)
+                return _WAIT_FOR_TICK  # read the move back on the next tick
+            outcome = state["move"]()
+            if outcome is _WAIT_FOR_TICK:
+                return outcome
+            device = state["device"]
+            fields = {"new_devices": [str(device.name)], "device_id": self._identity_for(device),
+                      "position": outcome["position"], "loaded_at": outcome["from_position"],
+                      "devices": self._chain_positions(track)}
+            if outcome.get("code"):
+                fields.update(move_error=outcome["error"], rollback_complete=outcome["rollback_complete"],
+                              note="Loaded, but not moved to position %d (see move_error)." % position)
+                return report(**fields)
+            return report(moved=outcome["moved"], positioned=True, **fields)
+
+        def cancel(failed):
+            if state["cancel"] is not None:
+                state["cancel"](failed)
+        return step, cancel
 
 
     
