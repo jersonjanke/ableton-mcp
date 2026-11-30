@@ -1,15 +1,20 @@
-"""Install / update the AbletonMCP MIDI Remote Script into Live's User Library.
+"""Install / update the AbletonMCP_JJ MIDI Remote Script into Live's User Library.
 
 Since Live 10.1.13, third-party control surface scripts are loaded from
 ``<User Library>/Remote Scripts/``. The similarly named
 ``Preferences/User Remote Scripts/`` folder is for legacy instant-mapping
 configurations (UserConfiguration.txt) and is NOT scanned for Python control
 surfaces — installing there is supported only as an opt-in (``--legacy``).
+
+This fork installs into ``Remote Scripts/AbletonMCP_JJ`` so it can run next to
+the stock ``AbletonMCP`` script (its own Control Surface slot, port 9877). The
+installer refuses to write into any folder named ``AbletonMCP``.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import logging
 import os
 import re
@@ -21,7 +26,12 @@ logger = logging.getLogger("ableton-mcp-remote-script")
 
 # Must match SCRIPT_VERSION in AbletonMCP_Remote_Script/__init__.py
 EXPECTED_REMOTE_SCRIPT_VERSION = "1.9.0"
-REMOTE_SCRIPT_FOLDER_NAME = "AbletonMCP"
+# Live names the Control Surface after this folder.
+REMOTE_SCRIPT_FOLDER_NAME = "AbletonMCP_JJ"
+# Folders that belong to another installation: the stock AbletonMCP script used
+# day to day. Compared case-insensitively, like Windows paths.
+PROTECTED_FOLDER_NAMES = frozenset({"abletonmcp"})
+BACKUP_SUFFIX_FORMAT = ".bak-%Y%m%d-%H%M%S"
 
 
 def bundled_remote_script_init() -> Path:
@@ -38,7 +48,7 @@ def bundled_remote_script_init() -> Path:
         if p.exists():
             return p
     raise FileNotFoundError(
-        "Could not locate AbletonMCP Remote Script __init__.py "
+        "Could not locate the AbletonMCP_JJ Remote Script __init__.py "
         f"(tried: {', '.join(str(c) for c in candidates)})"
     )
 
@@ -171,15 +181,56 @@ def discover_user_remote_script_dirs() -> list[Path]:
     return unique
 
 
+def protected_path_reason(path: Path) -> str | None:
+    """Why writing under ``path`` is refused, or None when it is allowed.
+
+    Checks the path as given and, when it can be resolved, its real location,
+    so a symlink or junction named AbletonMCP_JJ that points at the stock
+    AbletonMCP folder is refused too.
+    """
+    candidates = [Path(path)]
+    try:
+        candidates.append(Path(path).resolve())
+    except OSError:
+        pass
+    for candidate in candidates:
+        for part in candidate.parts:
+            if part.casefold() in PROTECTED_FOLDER_NAMES:
+                return (
+                    f"refusing to write under {candidate}: the '{part}' folder "
+                    "belongs to the stock AbletonMCP Remote Script, which this "
+                    "installer never touches"
+                )
+    return None
+
+
+def backup_path_for(dest: Path, now: datetime.datetime | None = None) -> Path:
+    """``__init__.py.bak-YYYYMMDD-HHMMSS`` next to ``dest``; never an existing file."""
+    stamp = (now or datetime.datetime.now()).strftime(BACKUP_SUFFIX_FORMAT)
+    candidate = dest.with_name(dest.name + stamp)
+    counter = 1
+    while candidate.exists():
+        candidate = dest.with_name(f"{dest.name}{stamp}-{counter}")
+        counter += 1
+    return candidate
+
+
 def install_remote_script(
     target_root: Path | None = None,
     *,
     force: bool = False,
     include_legacy: bool = False,
+    dry_run: bool = False,
+    now: datetime.datetime | None = None,
 ) -> list[dict]:
-    """Copy the bundled Remote Script into the User Library's Remote Scripts.
+    """Copy the bundled Remote Script into ``<Remote Scripts>/AbletonMCP_JJ``.
 
-    Returns a list of result dicts: {path, status, detail}.
+    An existing, different ``__init__.py`` is first copied to
+    ``__init__.py.bak-YYYYMMDD-HHMMSS``. With ``dry_run`` nothing is written
+    and the status says what would happen (``would-install``/``would-update``).
+    Destinations inside a folder named AbletonMCP are ``refused``.
+
+    Returns a list of result dicts: {path, status, detail, ...}.
     """
     skip = os.environ.get("ABLETON_MCP_SKIP_SCRIPT_INSTALL", "").strip().lower()
     if skip in {"1", "true", "yes", "on"} and not force:
@@ -207,31 +258,43 @@ def install_remote_script(
     src_bytes = src.read_bytes()
     results = []
     for root in targets:
+        dest_dir = root / REMOTE_SCRIPT_FOLDER_NAME
+        dest = dest_dir / "__init__.py"
+        refusal = protected_path_reason(dest_dir)
+        if refusal:
+            results.append({"path": str(dest), "status": "refused", "detail": refusal})
+            logger.warning("Remote Script not installed: %s", refusal)
+            continue
         try:
-            root.mkdir(parents=True, exist_ok=True)
-            dest_dir = root / REMOTE_SCRIPT_FOLDER_NAME
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / "__init__.py"
-
             backup: Path | None = None
-            if not dest.exists():
-                shutil.copy2(src, dest)
-                status = "installed"
-            elif dest.read_bytes() == src_bytes:
+            if dest.exists() and dest.read_bytes() == src_bytes:
                 status = "unchanged"
+            elif dry_run:
+                if dest.exists():
+                    backup = backup_path_for(dest, now)
+                    status = "would-update"
+                else:
+                    status = "would-install"
             else:
-                # Existing file differs — may be a user's own edit, so back it up
-                backup = dest.with_suffix(".py.bak")
-                shutil.copy2(dest, backup)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                if dest.exists():
+                    # Existing file differs (older version or a local edit):
+                    # keep a dated copy before replacing it.
+                    backup = backup_path_for(dest, now)
+                    shutil.copy2(dest, backup)
+                    status = "updated"
+                else:
+                    status = "installed"
                 shutil.copy2(src, dest)
-                status = "updated"
-
-            if dest.read_bytes() != src_bytes:
-                raise OSError("verification failed: destination does not match bundled script")
+                if dest.read_bytes() != src_bytes:
+                    raise OSError("verification failed: destination does not match bundled script")
 
             detail = f"script_version={EXPECTED_REMOTE_SCRIPT_VERSION}"
             if backup is not None:
-                detail += f"; previous version backed up to {backup.name}"
+                verb = "would be backed up" if dry_run else "backed up"
+                detail += f"; previous version {verb} to {backup.name}"
+            if dry_run:
+                detail += "; dry run, nothing written"
             if "User Remote Scripts" in root.parts:
                 detail += "; legacy location — not scanned by Live 10.1.13+"
 
@@ -242,10 +305,10 @@ def install_remote_script(
                 "script_version": EXPECTED_REMOTE_SCRIPT_VERSION,
                 "backup": str(backup) if backup else None,
             })
-            logger.info("Remote Script %s → %s", status, dest)
+            logger.info("Remote Script %s -> %s", status, dest)
         except Exception as e:
             results.append({
-                "path": str(root / REMOTE_SCRIPT_FOLDER_NAME / "__init__.py"),
+                "path": str(dest),
                 "status": "error",
                 "detail": str(e),
             })
@@ -254,11 +317,15 @@ def install_remote_script(
     return results
 
 
+SUCCESS_STATUSES = frozenset({"installed", "updated", "unchanged", "would-install", "would-update"})
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Install/update AbletonMCP MIDI Remote Script into Live's "
-            "User Library (Remote Scripts)"
+            "Install/update the AbletonMCP_JJ MIDI Remote Script into Live's "
+            "User Library (Remote Scripts/AbletonMCP_JJ). Never writes into the "
+            "stock AbletonMCP folder."
         )
     )
     parser.add_argument(
@@ -283,7 +350,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--list-targets",
         action="store_true",
-        help="Print discovered Remote Scripts dirs and exit",
+        help="Print discovered Remote Scripts dirs and the folder each install would write, then exit",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report what would be installed, updated or backed up without writing anything",
     )
     parser.add_argument(
         "--sync-bundle",
@@ -301,30 +373,44 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Missing {repo}")
             return 1
         shutil.copy2(repo, dest)
-        print(f"Synced {repo} → {dest}")
+        print(f"Synced {repo} -> {dest}")
         return 0
 
     if args.list_targets:
-        targets = discover_user_library_remote_script_dirs()
-        if args.legacy:
-            targets += discover_user_remote_script_dirs()
+        if args.target:
+            targets = [Path(args.target).expanduser()]
+        else:
+            targets = discover_user_library_remote_script_dirs()
+            if args.legacy:
+                targets += discover_user_remote_script_dirs()
         for p in targets:
-            print(p)
+            dest_dir = p / REMOTE_SCRIPT_FOLDER_NAME
+            note = " (refused: protected AbletonMCP folder)" if protected_path_reason(dest_dir) else ""
+            print(f"{p} -> {dest_dir}{note}")
         return 0
 
     target = Path(args.target).expanduser() if args.target else None
-    results = install_remote_script(target, force=args.force, include_legacy=args.legacy)
+    results = install_remote_script(
+        target, force=args.force, include_legacy=args.legacy, dry_run=args.dry_run
+    )
     for r in results:
         print(f"{r.get('status')}: {r.get('path') or '-'} ({r.get('detail')})")
 
+    if any(r.get("status") == "refused" for r in results):
+        return 1
     if any(r.get("status") == "error" for r in results) and not any(
-        r.get("status") in {"installed", "updated", "unchanged"} for r in results
+        r.get("status") in SUCCESS_STATUSES for r in results
     ):
         return 1
 
+    if args.dry_run:
+        print("\nDry run: nothing was written.")
+        return 0
+
     print(
-        "\nIf Ableton was already open: restart Live, or re-select AbletonMCP "
-        "under Preferences → Link/Tempo/MIDI → Control Surface."
+        f"\nIf Ableton was already open: restart Live, or re-select {REMOTE_SCRIPT_FOLDER_NAME} "
+        "under Settings > Link, Tempo & MIDI > Control Surface. Use a free slot and "
+        "leave AbletonMCP in its own slot."
     )
     return 0
 

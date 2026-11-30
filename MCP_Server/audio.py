@@ -10,7 +10,7 @@ device instead (macOS + ffmpeg):
 
 record() writes a WAV; analyze() turns a WAV into a few numbers a model can
 reason about (levels, stereo balance, rough tonal balance). analyze() needs
-numpy:  pip install "ableton-mcp[audio]"
+numpy:  pip install "ableton-mcp-jj[audio]"
 """
 
 import math
@@ -138,7 +138,7 @@ def analyze(path: str) -> dict:
     try:
         import numpy as np
     except ImportError:
-        raise RuntimeError('analyze_audio needs numpy: pip install "ableton-mcp[audio]"')
+        raise RuntimeError('analyze_audio needs numpy: pip install "ableton-mcp-jj[audio]"')
 
     with wave.open(path, "rb") as wav:
         if wav.getsampwidth() != 2:
