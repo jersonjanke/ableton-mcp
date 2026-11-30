@@ -25,7 +25,7 @@ from pathlib import Path
 logger = logging.getLogger("ableton-mcp-remote-script")
 
 # Must match SCRIPT_VERSION in AbletonMCP_Remote_Script/__init__.py
-EXPECTED_REMOTE_SCRIPT_VERSION = "1.9.0+jj.3"
+EXPECTED_REMOTE_SCRIPT_VERSION = "1.9.0+jj.4"
 # Live names the Control Surface after this folder.
 REMOTE_SCRIPT_FOLDER_NAME = "AbletonMCP_JJ"
 # Folders that belong to another installation: the stock AbletonMCP script used

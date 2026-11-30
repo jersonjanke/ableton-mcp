@@ -68,7 +68,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.0+jj.3"
+SCRIPT_VERSION = "1.9.0+jj.4"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -1739,8 +1739,9 @@ class _CaptureJob(object):
         bad = self.verify_pending()
         if bad:
             return self.fail("arm_failed", "The temporary capture track could not be armed")
-        if capture_read(self.slot, "will_record_on_start") is False:
-            return self.fail("slot_not_ready", "Live reports that firing the capture slot would not record")
+        # No will_record_on_start precondition: in Live 12.2.2 it is False on every idle slot, even on an
+        # armed track (it turns True only once a fired slot waits to record). A slot that never starts
+        # recording is caught after firing by the recording_not_started grace check in record().
         if capture_read(song, "is_playing", False):
             return self.fail("transport_running", "Playback was started during the setup")
         history = self.script._history_state()

@@ -92,9 +92,8 @@ class Slot(Recorded):
 
     @property
     def will_record_on_start(self):
-        if self._song.slot_not_ready:
-            return False
-        return bool(self._track.arm) and self.clip is None
+        # As in Live 12.2.2: False on an idle slot, even on an armed track.
+        return False
 
     def fire(self, record_length=None, launch_quantization=None, force_legato=False):
         song = self._song
@@ -167,7 +166,7 @@ class Song(Recorded):
         self.fail_set, self.ignore_set = {}, {}
         self.veto = None
         self.async_writes = async_writes
-        self.no_resampling = self.slot_not_ready = self.dead_fire = self.frozen = False
+        self.no_resampling = self.dead_fire = self.frozen = False
         self.bta_on_fire = self.session_on_fire = False
         self.pinned_implicit = []  # auto-armed regardless of the selection (another control surface)
         self.undo_depth = self.undo_max = self.undo_steps = 0
@@ -627,17 +626,12 @@ def start_time_ignored(song):
     song.ignore_set["Song"] = ("start_time",)
 
 
-def slot_not_ready(song):
-    song.slot_not_ready = True
-
-
 @pytest.mark.parametrize("async_writes", [False, True])
 @pytest.mark.parametrize("arrange,code", [
     (no_resampling, "resampling_unavailable"),
     (arm_refused, "arm_failed"),
     (start_time_raises, "capture_error"),
     (start_time_ignored, "start_position_mismatch"),
-    (slot_not_ready, "slot_not_ready"),
 ])
 def test_setup_failure_rolls_everything_back(rs, arrange, code, async_writes):
     rig = make_rig(rs, async_writes)
