@@ -1231,6 +1231,10 @@ def batch_verified_targets(command_type, params):
     if command_type == "edit_structure" and params["action"].startswith("rename_"):
         owner = {"rename_scene": "scene_id", "rename_clip": "clip_id"}.get(params["action"], "target_id")
         return [(params[owner], "name")]
+    if command_type in ("move_device", "delete_device"):
+        # The later check of a move needs the device still on its track, and a
+        # delete needs it gone: one device is moved or deleted once per batch.
+        return [(params["device_id"], "device")]
     return []
 
 
@@ -2607,65 +2611,116 @@ class AbletonMCP(ControlSurface):
                                  "devices cannot be reordered here")
 
     def _device_move_step(self, track, device, position):
-        """Start moving a top-level device of `track` to the final index `position`.
+        """Move a top-level device of `track` to the final index `position`, checking it at once.
 
-        Returns (step, cancel). step() answers _WAIT_FOR_TICK until the result has
-        been read back by identity on a later tick, then an outcome dict: moved /
-        unchanged, or code + error + rollback_complete. cancel(failed) puts an
-        unsettled device back where it was (request cancelled or timed out).
+        Returns (step, cancel, failure). failure is an outcome dict when the
+        immediate check, right after Song.move_device, saw the move fail (a
+        device that landed elsewhere is put back first), else None. step() is
+        the second check on a later tick: _WAIT_FOR_TICK, then an outcome dict
+        (moved / unchanged, or code + error + rollback_complete). cancel(failed)
+        puts an unsettled device back where it was (request cancelled or timed out).
 
         Song.move_device takes an insertion slot of the current chain (0 = before
         the first device, len = after the last), so a move to the right needs the
         final index + 1; Live's own Push2 script moves right with index + 2 and left
-        with index - 1. Live may use another slot when the requested one breaks the
-        device-type order; a device that lands anywhere else than asked is moved
-        back to where it was.
+        with index - 1. Its 12.2.2 docstring: "If the device cannot be moved to this
+        position, the nearest possible position is chosen. If the device type is not
+        valid, a runtime error is raised. Returns the index, where the device was
+        moved to."
+
+        The immediate check reads the chain right after the call (LOM structure
+        edits are visible at once) and fails synchronously, so a batch stops
+        before its next entry. It only fails on evidence: an exception, a device
+        seen elsewhere, or a chain still unchanged while Live's own return value
+        says the device stayed. A chain still unchanged while the return value
+        claims the requested index (or is not an index) is left to the next tick,
+        so a host that updates the chain late gets no false failure. After a move
+        confirmed at once, the later check only requires the device to still be
+        on the track: later entries of the same batch may reorder the chain
+        around it.
         """
         origin = self._device_position(track, device)
         if origin is None:
             raise CommandFailure("stale_target", "Device is no longer a top-level device of this track")
-        state = {"phase": "verify", "waits": 0, "error": None, "settled": False}
+        state = {"mode": "confirmed", "waits": 0, "error": None, "settled": False}
 
         def issue(final):
             current = self._device_position(track, device)
             if current is None:
                 raise ValueError("the device left the track")
-            self._song.move_device(device, track, final + 1 if final > current else final)
+            return self._song.move_device(device, track, final + 1 if final > current else final)
 
         def outcome(**fields):
             state["settled"] = True
             fields["from_position"] = origin
             return fields
 
-        def restored(current):
+        def lost():
+            return outcome(moved=False, code="move_unverified", rollback_complete=False, position=None,
+                           error="The device is no longer a top-level device of this track; inspect the chain")
+
+        def refused(reason):
+            return outcome(moved=False, code="move_refused", rollback_complete=True, position=origin,
+                           error="%s; nothing changed" % reason)
+
+        def misplaced(current):
+            return "Live placed the device at position %d instead of %d%s" % (current, position, MOVE_ORDER_HINT)
+
+        def back_text(message, current):
             back = current == origin
-            message = state["error"] + ("; the device is at position %d, where it started" % origin if back else
-                                        "; it could not be put back at position %d, inspect the chain" % origin)
-            return outcome(moved=False, code="move_failed", error=message, rollback_complete=back, position=current)
+            return back, message + ("; the device is at position %d, where it started" % origin if back else
+                                    "; it could not be put back at position %d, inspect the chain" % origin)
+
+        def put_back_now(current, message):
+            try:
+                issue(origin)
+            except Exception as error:
+                return outcome(moved=False, code="move_failed", rollback_complete=False, position=current,
+                               error=message + "; moving it back failed: " + lom_error_text(error))
+            now = self._device_position(track, device)
+            back, text = back_text(message, now)
+            return outcome(moved=False, code="move_failed", rollback_complete=back, position=now, error=text)
+
+        def check_now(returned, error):
+            current = self._device_position(track, device)
+            if current == position:
+                return None
+            if current is None:
+                return lost()
+            if current != origin:
+                return put_back_now(current, misplaced(current))
+            if error is not None:
+                return outcome(moved=False, code="move_failed", rollback_complete=True, position=origin,
+                               error="Live refused the move: %s; the device is at position %d, where it started"
+                               % (error, origin))
+            if isinstance(returned, int) and not isinstance(returned, bool) and returned == origin:
+                return refused("Live kept the device at position %d instead of %d%s" % (origin, position, MOVE_ORDER_HINT))
+            state["mode"] = "late"  # Live may show the new order only on a later tick
+            return None
 
         def step():
             current = self._device_position(track, device)
-            if state["phase"] == "restore":
-                return restored(current)
+            if state["mode"] == "confirmed":
+                return lost() if current is None else outcome(moved=True, position=current)
+            if state["mode"] == "restore":
+                back, text = back_text(state["error"], current)
+                return outcome(moved=False, code="move_failed", rollback_complete=back, position=current, error=text)
             if current == position:
                 return outcome(moved=True, position=position)
             if current == origin and state["waits"] < 1:
                 state["waits"] += 1  # one extra tick in case the host updates late
                 return _WAIT_FOR_TICK
             if current == origin:
-                return outcome(moved=False, code="move_refused", rollback_complete=True, position=origin,
-                               error="Live kept the device at position %d instead of %d%s; nothing changed"
-                               % (origin, position, MOVE_ORDER_HINT))
+                return refused("Live kept the device at position %d instead of %d%s" % (origin, position, MOVE_ORDER_HINT))
             if current is None:
-                return outcome(moved=False, code="move_unverified", rollback_complete=False, position=None,
-                               error="The device is no longer a top-level device of this track; inspect the chain")
-            state["error"] = "Live placed the device at position %d instead of %d%s" % (current, position, MOVE_ORDER_HINT)
+                return lost()
+            state["error"] = misplaced(current)
             try:
                 issue(origin)
             except Exception as error:
                 return outcome(moved=False, code="move_failed", rollback_complete=False, position=current,
                                error=state["error"] + "; moving it back failed: " + lom_error_text(error))
-            state["phase"] = "restore"
+            state["mode"] = "restore"
             return _WAIT_FOR_TICK
 
         def cancel(failed_request):
@@ -2675,17 +2730,28 @@ class AbletonMCP(ControlSurface):
                     issue(origin)
 
         if origin == position:
-            return (lambda: outcome(moved=False, unchanged=True, position=origin)), cancel
+            return (lambda: outcome(moved=False, unchanged=True, position=origin)), cancel, None
+        returned = error = None
         try:
-            issue(position)
-        except Exception as error:
-            # Read back on the next tick whether the device is still where it was.
-            state["error"] = "Live refused the move: " + lom_error_text(error)
-            state["phase"] = "restore"
-        return step, cancel
+            returned = issue(position)
+        except Exception as caught:
+            error = lom_error_text(caught)
+        failure = check_now(returned, error)
+        if failure is not None:
+            return (lambda: failure), cancel, failure
+        return step, cancel, None
+
+    def _move_failure(self, result, track):
+        return CommandFailure(result["code"], result["error"], {
+            "rollback_complete": result["rollback_complete"], "position": result["position"],
+            "from_position": result["from_position"], "devices": self._chain_positions(track)})
 
     def _cmd_move_device(self, params):
-        """Move one top-level device to a final index of its own track's chain."""
+        """Move one top-level device to a final index of its own track's chain.
+
+        A failure seen right after Song.move_device is raised at once (the device
+        is put back first); the result is read again on the next tick.
+        """
         unknown = set(params) - MOVE_DEVICE_FIELDS
         if unknown:
             raise ValueError("Unknown move_device field(s): " + ", ".join(sorted(unknown)))
@@ -2701,21 +2767,22 @@ class AbletonMCP(ControlSurface):
             raise IndexError("position %d is out of range: the chain has %d device(s), so use 0..%d"
                              % (position, count, count - 1))
         self._require_move_device()
-        step, cancel = self._device_move_step(track, device, position)
+        step, cancel, failure = self._device_move_step(track, device, position)
+        if failure is not None:
+            raise self._move_failure(failure, track)
 
         def finish():
             result = step()
             if result is _WAIT_FOR_TICK:
                 return result
             if result.get("code"):
-                raise CommandFailure(result["code"], result["error"], {
-                    "rollback_complete": result["rollback_complete"], "position": result["position"],
-                    "from_position": result["from_position"], "devices": self._chain_positions(track)})
+                raise self._move_failure(result, track)
+            # position is where the device is now: later entries of a batch may have shifted it.
             return {"moved": result["moved"], "position": result["position"],
                     "from_position": result["from_position"], "device_name": str(device.name),
                     "device_id": self._identity_for(device), "track_index": params.get("track_index", 0),
                     "track_type": params.get("track_type", "track"), "target_id": self._identity_for(track),
-                    "devices": self._chain_positions(track)}
+                    "requested_position": position, "devices": self._chain_positions(track)}
         return DeferredOperation(finish, cancel, max_ticks=4)
 
     def _cmd_delete_device(self, params):
@@ -2723,6 +2790,10 @@ class AbletonMCP(ControlSurface):
 
         Adapted from upstream PR #156 ("Add guarded delete_device", dowagercode,
         MIT). Deletion runs under the delete safety category, off by default.
+        The removal is only checked on the next tick: delete_device returns
+        nothing, so a device still listed right after the call cannot be told
+        apart from a host that updates the chain late, and failing at once
+        could report a deletion that does happen.
         """
         unknown = set(params) - DEVICE_SELECTOR_FIELDS
         if unknown:
@@ -4493,8 +4564,9 @@ class AbletonMCP(ControlSurface):
                                   position=self._device_position(track, device), devices=self._chain_positions(track),
                                   note="Not moved: after loading the chain has %d device(s), so position %d does "
                                        "not exist (the load replaced a device?)." % (count, position))
-                state["move"], state["cancel"] = self._device_move_step(track, device, position)
-                return _WAIT_FOR_TICK  # read the move back on the next tick
+                state["move"], state["cancel"], failure = self._device_move_step(track, device, position)
+                if failure is None:
+                    return _WAIT_FOR_TICK  # read the move back again on the next tick
             outcome = state["move"]()
             if outcome is _WAIT_FOR_TICK:
                 return outcome

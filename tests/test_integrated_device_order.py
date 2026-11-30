@@ -11,6 +11,7 @@ import types
 
 import pytest
 
+from tests.test_batch_undo import tick, undo_steps
 from tests.test_remote_script_bridge import _load_script_module, make_instance, start_request, finish_request
 
 RANK = {"midi": 0, "instrument": 1, "audio": 2}
@@ -64,8 +65,9 @@ class Song:
     def move_device(self, device, target, target_position):
         self.log.append(("move", device.name, target_position))
         if self.deferred:
+            # Live answers with the final index; the chain shows it only later.
             self.pending.append((device, target, target_position))
-            return -1
+            return self._move(device, Holder(target.name, list(target.devices)), target_position)
         return self._move(device, target, target_position)
 
     def apply_pending(self):
@@ -75,6 +77,7 @@ class Song:
 
     @staticmethod
     def _move(device, target, target_position):
+        """Live's contract: insertion slot in, nearest allowed slot used, final index out."""
         devices = target.devices
         current = devices.index(device)
         slot = max(0, min(target_position, len(devices)))
@@ -298,6 +301,48 @@ def test_host_exception_is_reported_with_readback(guitar, rs):
     response = run(guitar, "move_device", selector(guitar, track, track.devices[1], device_index=1, position=0))
     assert response["error"]["code"] == "move_failed" and "Cannot move device" in response["message"]
     assert response["error"]["details"]["rollback_complete"] is True
+
+
+def test_refusal_misplacement_and_host_errors_fail_at_once(guitar, rs):
+    """Seen right after Song.move_device: the command raises with no later tick."""
+    keys = Holder("Keys", [Device("Arpeggiator", "midi"), Device("Piano", "instrument"),
+                           Device("EQ Eight"), Device("Reverb")])
+    guitar._song.tracks.append(keys)
+    eq, reverb = keys.devices[2:]
+    with pytest.raises(rs.CommandFailure) as raised:  # Live keeps the EQ after the instrument
+        guitar._cmd_move_device(selector(guitar, keys, eq, track_index=2, device_index=2, position=0))
+    assert raised.value.code == "move_refused" and raised.value.details["rollback_complete"] is True
+    with pytest.raises(rs.CommandFailure) as raised:  # Live puts the Reverb at 2: it goes back to 3 at once
+        guitar._cmd_move_device(selector(guitar, keys, reverb, track_index=2, device_index=3, position=0))
+    assert raised.value.code == "move_failed" and raised.value.details["rollback_complete"] is True
+    assert names(keys) == ["Arpeggiator", "Piano", "EQ Eight", "Reverb"]
+    guitar._song.move_device = lambda *args: (_ for _ in ()).throw(RuntimeError("Invalid device type"))
+    with pytest.raises(rs.CommandFailure, match="Invalid device type") as raised:
+        guitar._cmd_move_device(selector(guitar, keys, eq, track_index=2, device_index=2, position=3))
+    assert raised.value.code == "move_failed" and raised.value.details["rollback_complete"] is True
+
+
+def test_unchanged_chain_without_an_index_reply_waits_for_the_next_tick(guitar, rs):
+    guitar._song.deferred = True
+    real = guitar._song.move_device
+    guitar._song.move_device = lambda *args: [real(*args), None][1]  # host returns no index
+    track = guitar._song.tracks[0]
+    op = guitar._cmd_move_device(selector(guitar, track, track.devices[1], device_index=1, position=0))
+    assert op.poll() is rs._WAIT_FOR_TICK
+    guitar._song.apply_pending()
+    assert op.poll()["position"] == 0
+    op.close()
+
+
+def test_device_lost_before_the_second_check_is_reported(guitar, rs):
+    track = guitar._song.tracks[0]
+    tuner = track.devices[1]
+    op = guitar._cmd_move_device(selector(guitar, track, tuner, device_index=1, position=0))
+    assert names(track) == ["Tuner", "Archetype Cory Wong"]
+    track.devices.remove(tuner)
+    with pytest.raises(rs.CommandFailure) as raised:
+        op.poll()
+    assert raised.value.code == "move_unverified" and raised.value.details["rollback_complete"] is False
 
 
 def test_cancelled_move_puts_the_device_back(guitar):
@@ -557,20 +602,23 @@ def batch(*commands, **params):
     return {"type": "batch_commands", "params": params}
 
 
-def test_moves_in_a_batch_share_one_undo_step(guitar):
+def test_moves_in_a_batch_apply_in_one_tick_and_one_undo_step(guitar):
     track = guitar._song.tracks[1]
     a, b, c, d = track.devices
     worker, replies = start_request(guitar, batch(
+        ("move_device", selector(guitar, track, a, track_index=1, device_index=0, position=2)),
         ("move_device", selector(guitar, track, d, track_index=1, device_index=3, position=0)),
-        ("move_device", selector(guitar, track, a, track_index=1, device_index=1, position=3)),
     ))
-    for _ in range(3):
-        guitar.update_display()
+    tick(guitar)   # both moves apply here, inside one begin/end pair
+    assert names(track) == ["D", "B", "C", "A"] and not replies
+    tick(guitar)   # the second checks
     report = finish_request(worker, replies)["result"]
-    assert report["applied"] == [0, 1] and report["undo_reverts_batch"] is True
-    assert names(track) == ["D", "B", "C", "A"]
-    assert report["results"][0]["result"]["moved"] is True and report["results"][1]["result"]["position"] == 3
-    assert guitar._song.log.count("begin") == guitar._song.log.count("end") == 1
+    assert report["applied"] == [0, 1] and report["single_tick"] is True and report["undo_grouped"] is True
+    assert report["expected_undo_steps"] == 1
+    assert undo_steps(guitar._song.log) == [[("move", "A", 3), ("move", "D", 0)]]
+    # The second move shifted A from 2 to 3; its later check only needs A still on the track.
+    assert report["results"][0]["result"]["moved"] is True and report["results"][0]["result"]["position"] == 3
+    assert report["results"][1]["result"]["position"] == 0
 
 
 @pytest.mark.parametrize("params,match", [
@@ -597,28 +645,40 @@ def test_delete_in_a_batch_follows_the_policy(guitar, policy):
     assert response["error"]["code"] == "batch_invalid" and "Safety policy refuses delete" in response["message"]
     assert track.devices == [amp, tuner]
     policy({"allow": {"delete": True}})
-    worker, replies = start_request(guitar, batch(
-        ("move_device", selector(guitar, track, tuner, device_index=1, position=0)),
-        ("delete_device", selector(guitar, track, tuner, device_index=0))))  # the Tuner is first by then
-    for _ in range(3):
-        guitar.update_display()
+    worker, replies = start_request(guitar, batch(entry))
+    tick(guitar)
+    tick(guitar)
     report = finish_request(worker, replies)["result"]
-    assert report["applied"] == [0, 1] and track.devices == [amp]
+    assert report["applied"] == [0] and report["expected_undo_steps"] == 1 and track.devices == [amp]
 
 
-def test_failed_move_in_a_batch_stops_it_cleanly(guitar):
+def test_moving_and_deleting_one_device_in_a_batch_is_refused(guitar, policy):
+    policy({"allow": {"delete": True}})
+    track = guitar._song.tracks[0]
+    amp, tuner = track.devices
+    for second in (("delete_device", selector(guitar, track, tuner, device_index=0)),
+                   ("move_device", selector(guitar, track, tuner, device_index=0, position=1))):
+        response = guitar._execute_command(batch(
+            ("move_device", selector(guitar, track, tuner, device_index=1, position=0)), second))
+        assert response["error"]["code"] == "batch_invalid"
+        assert "Command 1 (%s): writes a target already written by command 0" % second[0] in response["message"]
+        assert "nothing was executed" in response["message"]
+    assert track.devices == [amp, tuner] and not [e for e in guitar._song.log if e[0] == "move"]
+
+
+def test_failed_move_in_a_batch_stops_it_before_the_next_entry(guitar):
     track = Holder("Keys", [Device("Piano", "instrument"), Device("Reverb")])
     guitar._song.tracks.append(track)
     worker, replies = start_request(guitar, batch(
         ("move_device", selector(guitar, track, track.devices[1], track_index=2, device_index=1, position=0)),
         ("set_track_name", {"track_index": 0, "name": "never"})))
-    for _ in range(4):
-        guitar.update_display()
+    tick(guitar)   # the refusal is seen right after Song.move_device, in the batch tick
     response = finish_request(worker, replies)
     report = response["error"]["details"]
     assert response["error"]["code"] == "batch_failed" and report["failed"] == [0] and report["not_run"] == [1]
     assert report["results"][0]["error"]["code"] == "move_refused"
-    assert guitar._song.tracks[0].name == "Guitarra Clean"
+    assert report["results"][0]["error"]["phase"] == "apply"
+    assert guitar._song.tracks[0].name == "Guitarra Clean" and names(track) == ["Piano", "Reverb"]
 
 
 # ---------------------------------------------------------------- advertising and server side
