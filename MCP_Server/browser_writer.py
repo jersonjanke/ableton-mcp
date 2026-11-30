@@ -10,8 +10,23 @@ Live keeps the browser sidebar in two files (``live_library`` is the read side):
   no triggers, and the full-text table ``search_aggregation`` (a tokenizer that only
   exists inside Live) is never touched: changing ``files.colors`` does not reach it.
 
-A write experiment on Live 12.2.2 (Live closed) showed Live keeps both kinds of change:
-a collection renamed in ``Library.cfg`` and a plugin added to a collection in the db.
+* ``<User Library>/Ableton Folder Info/<major>/<uuid>.xmp`` (XMP, UTF-8, LF): one
+  sidecar per plugin that is in a collection. ``ablFR:deviceId`` equals
+  ``files.device_id`` and each ``<rdf:li>N</rdf:li>`` of the ``ablFR:colors`` bag is
+  collection N (bit N of ``files.colors``). The file name is a UUID v5 whose rule is
+  unknown, so this module never creates a sidecar, it only edits or deletes one.
+
+What Live 12.2.2 does with them (tests on the user's machine, 2026-11-30):
+
+* At startup Live re-applies the sidecars of installed plugins to the db, so a change
+  written only to the db was undone. Sidecars of ghost rows are not re-applied.
+* A plugin taken out of every collection in Live's UI has no sidecar at all: "no
+  ``.xmp``" is the state Live itself produces for "no collection", so an empty bag is
+  written by deleting the file (its copy stays in the backup).
+* A plugin added to a collection only in the db (no sidecar) stayed in the collection
+  after a restart (tested once). Such an addition is written to the db only and reported
+  as ``sidecar: "none"`` with a warning.
+* ``Library.cfg`` renames and visibility changes are kept.
 
 Safety model
 ------------
@@ -24,8 +39,14 @@ Safety model
 * ``Library.cfg`` is edited as bytes: only the attribute values (or the single line) that
   change are touched, so encoding, line endings and every other byte stay identical.
   The result is checked with an XML parser and written atomically.
+* Sidecars are written before the database (Live reads them at startup), each one
+  atomically. Only the ``<rdf:li>`` lines of the bag change; every other byte stays
+  identical. Each write is guarded by the file's hash seen when planning. Two sidecars
+  with the same ``deviceId`` for a plugin being changed are refused.
 * The database is changed in one SQLite transaction. Each UPDATE is guarded by the
   colours seen when planning, so a row that changed in the meantime aborts everything.
+* The backup holds the db, ``Library.cfg`` and every sidecar about to change or be
+  deleted, in one manifest; a restore recreates deleted sidecars.
 * A failure after the backup restores it automatically.
 """
 from __future__ import annotations
@@ -49,6 +70,7 @@ from typing import Any, Callable, Iterable
 
 from . import live_library as lib
 from .live_library import LibraryDataError, normalize
+from .remote_script_install import _user_library_from_library_cfg, discover_user_library_remote_script_dirs
 
 COLLECTION_MASK = sum(1 << index for index in lib.COLLECTION_INDEXES)  # bits 1..7 = 0xFE
 MAX_TOP_BY_USE = 100
@@ -174,10 +196,11 @@ def _shm(db: Path) -> Path:
 
 
 def create_backup(files: Iterable[Path | str], operation: str, *, root: Path | str | None = None,
-                  now: datetime.datetime | None = None) -> Path:
+                  now: datetime.datetime | None = None, extra: dict[str, Any] | None = None) -> Path:
     """Copy ``files`` into a new ``organizar-<stamp>`` folder with a verified manifest.
 
-    Missing files are recorded as ``absent`` (a restore deletes them again).
+    Missing files are recorded as ``absent`` (a restore deletes them again). ``extra``
+    adds informational keys to the manifest.
     """
     root = Path(root) if root else backup_root()
     now = now or datetime.datetime.now()
@@ -207,7 +230,7 @@ def create_backup(files: Iterable[Path | str], operation: str, *, root: Path | s
             entries.append({"name": path.name, "original": str(path), "sha256": digest, "size": len(data)})
         manifest = {"format": MANIFEST_FORMAT, "tool": "ableton-mcp-jj browser_writer",
                     "operation": operation, "created": now.isoformat(timespec="seconds"),
-                    "files": entries}
+                    **(extra or {}), "files": entries}
         (folder / MANIFEST_NAME).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         if json.loads((folder / MANIFEST_NAME).read_text(encoding="utf-8")) != manifest:
             raise BrowserWriteError("backup manifest does not read back as written")
@@ -220,8 +243,11 @@ def create_backup(files: Iterable[Path | str], operation: str, *, root: Path | s
 _RESTORABLE_DB = re.compile(r"^Live-files-\d+\.db(?:-wal)?$", re.IGNORECASE)
 
 
-def _restore_target(entry: Any) -> Path:
-    """Where a manifest entry goes back to; only Live's own browser files are allowed."""
+def _restore_target(entry: Any, sidecar_dirs: Iterable[Path] = ()) -> Path:
+    """Where a manifest entry goes back to; only Live's own browser files are allowed.
+
+    A ``.xmp`` sidecar is allowed only directly inside one of ``sidecar_dirs`` (resolved).
+    """
     if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) \
             or not isinstance(entry.get("original"), str):
         raise BrowserWriteError(f"malformed manifest entry: {entry!r}")
@@ -233,7 +259,19 @@ def _restore_target(entry: Any) -> Path:
         return target
     if name == "Library.cfg" and lib.preferences_root().resolve() in resolved.parents:
         return target
+    if name.lower().endswith(".xmp") and resolved.parent in set(sidecar_dirs):
+        return target
     raise BrowserWriteError(f"manifest entry {name!r} points outside Live's browser files: {target}")
+
+
+def _allowed_sidecar_dirs(explicit: Path | str | None = None) -> set[Path]:
+    """Sidecar folders a restore may write into: Live's own and ``explicit`` (resolved)."""
+    dirs = {Path(explicit).resolve()} if explicit else set()
+    try:
+        dirs.add(sidecar_dir().resolve())
+    except (LibraryDataError, OSError):
+        pass
+    return dirs
 
 
 def _read_manifest(folder: Path) -> dict[str, Any]:
@@ -249,15 +287,31 @@ def _read_manifest(folder: Path) -> dict[str, Any]:
     return manifest
 
 
+def _sidecars_created_since(manifest: dict[str, Any], allowed: set[Path]) -> list[str]:
+    """Warnings for plugins written to the db only whose sidecar exists now (Live made one)."""
+    pending = manifest.get("sidecars_not_written")
+    folder = manifest.get("sidecar_dir")
+    if not pending or not isinstance(folder, str) or Path(folder).resolve() not in allowed:
+        return []
+    index, _unreadable = index_sidecars(Path(folder))
+    return [f"{', '.join(item.get('names') or [item['device_id']])}: was changed in the db only, but "
+            f"{', '.join(s.path.name for s in index[item['device_id']])} exists now (probably made by Live). "
+            "Live re-applies it at startup, so the restored collections of this plugin may not stick; "
+            "check it in Live."
+            for item in pending if isinstance(item, dict) and index.get(item.get("device_id"))]
+
+
 def restore_backup(backup_dir: Path | str, dry_run: bool = False, *, live_check: LiveCheck | None = None,
-                   root: Path | str | None = None, safety_backup: bool = True) -> dict[str, Any]:
+                   root: Path | str | None = None, safety_backup: bool = True,
+                   xmp_dir: Path | str | None = None) -> dict[str, Any]:
     """Put the files of a backup made by this module back in place (Live must be closed).
 
     Every copy is verified against the manifest before anything is written. The
     database's ``-shm`` is deleted (SQLite rebuilds it) and its ``-wal`` is restored or
-    deleted, so a stale journal never meets the restored database. Unless
-    ``safety_backup`` is False, the current files are backed up first, so a restore can
-    itself be undone.
+    deleted, so a stale journal never meets the restored database. ``.xmp`` sidecars
+    that were deleted are recreated. Unless ``safety_backup`` is False, the current
+    files are backed up first (a missing sidecar as "absent"), so a restore can itself
+    be undone. ``xmp_dir`` allows sidecars in that folder besides Live's own.
     """
     root = Path(root) if root else backup_root()
     folder = Path(backup_dir)
@@ -266,9 +320,10 @@ def restore_backup(backup_dir: Path | str, dry_run: bool = False, *, live_check:
     if root.resolve() not in folder.resolve().parents:
         raise BrowserWriteError(f"only backups made by this tool under {root} can be restored")
     manifest = _read_manifest(folder)
+    allowed = _allowed_sidecar_dirs(xmp_dir)
     actions, targets, databases = [], [], []
     for entry in manifest["files"]:
-        target = _restore_target(entry)
+        target = _restore_target(entry, allowed)
         targets.append(target)
         current = _sha256(target.read_bytes()) if target.is_file() else None
         if entry.get("absent"):
@@ -277,12 +332,13 @@ def restore_backup(backup_dir: Path | str, dry_run: bool = False, *, live_check:
         copy = folder / entry["name"]
         if not copy.is_file() or _sha256(copy.read_bytes()) != entry.get("sha256"):
             raise BrowserWriteError(f"backup copy {copy} is missing or does not match its manifest hash")
-        actions.append({"file": str(target),
-                        "action": "unchanged" if current == entry["sha256"] else "restore"})
+        actions.append({"file": str(target), "action": "unchanged" if current == entry["sha256"] else (
+            "recreate" if current is None else "restore")})
         if re.fullmatch(r"Live-files-\d+\.db", entry["name"], re.IGNORECASE):
             databases.append(target)
     result: dict[str, Any] = {"backup_dir": str(folder), "operation": manifest.get("operation"),
-                              "created": manifest.get("created"), "files": actions}
+                              "created": manifest.get("created"), "files": actions,
+                              "warnings": _sidecars_created_since(manifest, allowed)}
     if dry_run:
         running = _running(live_check)
         result.update(dry_run=True, restored=False, live_running=running,
@@ -291,7 +347,8 @@ def restore_backup(backup_dir: Path | str, dry_run: bool = False, *, live_check:
     ensure_live_closed(live_check)
     if safety_backup:
         result["safety_backup"] = str(create_backup(
-            [t for t in targets if t.exists()], f"before restoring {folder.name}", root=root))
+            [t for t in targets if t.exists() or t.suffix.lower() == ".xmp"],
+            f"before restoring {folder.name}", root=root))
     for db in databases:  # drop the journal first so it never meets the restored db
         for companion in (_shm(db), _wal(db)):
             if companion.exists():
@@ -499,6 +556,140 @@ def _eol_and_indent(cfg: LibraryCfg, label: _Label) -> tuple[bytes, bytes]:
     eol = b"\r\n" if line.endswith(b"\r\n") else (b"\n" if line.endswith(b"\n") else b"\r\n")
     indent = cfg.data[line_start:label.start]
     return eol, (indent if not indent.strip() else b"")
+
+
+# ---------------------------------------------------------------------------
+# Per-plugin collection sidecars (.xmp)
+# ---------------------------------------------------------------------------
+
+SIDECAR_FOLDER = "Ableton Folder Info"
+_RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+_XMP_NS = {"rdf": _RDF, "ablFR": "https://ns.ableton.com/xmp/fs-resources/1.0/"}
+_XMP_ROOT = "{adobe:ns:meta/}xmpmeta"
+# The bag exactly as Live writes it: one <rdf:li> per line inside <rdf:Bag>.
+_XMP_BAG = re.compile(rb"<ablFR:colors>[ \t]*\r?\n[ \t]*<rdf:Bag>[ \t]*\r?\n"
+                      rb"((?:[ \t]*<rdf:li>[^<\r\n]*</rdf:li>[ \t]*\r?\n)+)[ \t]*</rdf:Bag>")
+_XMP_LI = re.compile(rb"([ \t]*)<rdf:li>([^<\r\n]*)</rdf:li>[ \t]*(\r?\n)")
+
+
+def _live_major(library_cfg: Path) -> str:
+    for part in (library_cfg.parent.name, library_cfg.parent.parent.name):
+        match = re.match(r"Live (\d+)(?:\.|$)", part)
+        if match:
+            return match.group(1)
+    match = re.search(rb'Creator="Ableton Live (\d+)\.', library_cfg.read_bytes()[:4096])
+    if match:
+        return match.group(1).decode("ascii")
+    raise LibraryDataError(f"cannot tell Live's major version from {library_cfg}")
+
+
+def sidecar_dir(library_cfg: Path | str | None = None) -> Path:
+    """Live's per-plugin collection sidecars: ``<User Library>/Ableton Folder Info/<major>``.
+
+    The User Library is the one named in ``library_cfg`` (newest Live's by default), read
+    as the Remote Script installer reads it; if that file names none, the installer's
+    discovery (newest Live first, then the default location) is used. ``<major>`` is
+    Live's major version, e.g. "12" for the ``Live 12.2.2`` preferences folder.
+    """
+    cfg = Path(library_cfg) if library_cfg else lib.find_library_cfg()
+    library = _user_library_from_library_cfg(cfg)
+    if library is None:
+        found = discover_user_library_remote_script_dirs()
+        if not found:
+            raise LibraryDataError("No Ableton User Library found (expected %USERPROFILE%\\Documents\\Ableton\\"
+                                   "User Library or the location in Live's Library.cfg)")
+        library = found[0].parent
+    return library / SIDECAR_FOLDER / _live_major(cfg)
+
+
+@dataclass
+class Sidecar:
+    """One ``.xmp`` file. ``device_id`` is None when it cannot be read; ``bag`` is None when
+    its collections cannot be read; ``span`` (the ``<rdf:li>`` lines) is None when the bag
+    is not laid out as Live writes it, so it is not edited."""
+    path: Path
+    data: bytes
+    device_id: str | None = None
+    bag: list[int] | None = None
+    problem: str | None = None
+    span: tuple[int, int] | None = None
+    li_indent: bytes = b""
+    eol: bytes = b"\n"
+
+    @property
+    def sha256(self) -> str:
+        return _sha256(self.data)
+
+
+def parse_sidecar(data: bytes, path: Path | str) -> Sidecar:
+    """Read a sidecar's ``deviceId`` and collections bag, checked against an XML parser."""
+    sidecar = Sidecar(Path(path), data)
+    try:
+        data.decode("utf-8")
+        root = ET.fromstring(data)
+    except (UnicodeDecodeError, ET.ParseError) as error:
+        sidecar.problem = f"not valid UTF-8 XML ({error})"
+        return sidecar
+    ids = root.findall(".//ablFR:deviceId", _XMP_NS) if root.tag == _XMP_ROOT else []
+    if len(ids) != 1 or not ids[0].text:
+        sidecar.problem = "no single ablFR:deviceId"
+        return sidecar
+    sidecar.device_id = ids[0].text
+    blocks = root.findall(".//ablFR:colors", _XMP_NS)
+    bags = list(blocks[0]) if len(blocks) == 1 else []
+    items = list(bags[0]) if len(bags) == 1 and bags[0].tag == f"{{{_RDF}}}Bag" else []
+    values = [item.text or "" for item in items]
+    if not items or any(item.tag != f"{{{_RDF}}}li" or len(item) for item in items):
+        sidecar.problem = "no single ablFR:colors rdf:Bag with rdf:li items"
+        return sidecar
+    if not all(v.isdigit() and int(v) in lib.COLLECTION_INDEXES for v in values) or len(set(values)) != len(values):
+        sidecar.problem = f"unexpected collection values {values}"
+        return sidecar
+    sidecar.bag = sorted(int(v) for v in values)
+    matches = list(_XMP_BAG.finditer(data))
+    lines = list(_XMP_LI.finditer(data, *matches[0].span(1))) if len(matches) == 1 else []
+    if lines and sorted(int(line.group(2)) for line in lines if line.group(2).isdigit()) == sidecar.bag \
+            and len(lines) == len(values):
+        sidecar.span = matches[0].span(1)
+        sidecar.li_indent, sidecar.eol = lines[0].group(1), lines[0].group(3)
+    else:
+        sidecar.problem = "the collections bag is not laid out as Live writes it"
+    return sidecar
+
+
+def render_sidecar(sidecar: Sidecar, bag: Iterable[int]) -> bytes:
+    """The sidecar's bytes with only its ``<rdf:li>`` lines replaced by ``bag`` (non-empty)."""
+    bag = sorted(set(bag))
+    if not bag or not set(bag) <= set(lib.COLLECTION_INDEXES):
+        raise BrowserWriteError(f"cannot write the bag {bag} into {sidecar.path.name}")
+    if sidecar.span is None:
+        raise BrowserWriteError(f"{sidecar.path.name}: {sidecar.problem or 'unknown layout'}; refusing to edit it")
+    start, end = sidecar.span
+    lines = b"".join(sidecar.li_indent + b"<rdf:li>%d</rdf:li>" % index + sidecar.eol for index in bag)
+    data = sidecar.data[:start] + lines + sidecar.data[end:]
+    check = parse_sidecar(data, sidecar.path)
+    if check.device_id != sidecar.device_id or check.bag != bag or check.span is None \
+            or data[:start] != sidecar.data[:start] or data[start + len(lines):] != sidecar.data[end:]:
+        raise BrowserWriteError(f"edited {sidecar.path.name} does not read back as expected; nothing written")
+    return data
+
+
+def index_sidecars(folder: Path | str | None) -> tuple[dict[str, list[Sidecar]], list[Sidecar]]:
+    """Every ``*.xmp`` in ``folder`` by ``deviceId``, plus the ones that cannot be read."""
+    by_device: dict[str, list[Sidecar]] = defaultdict(list)
+    unreadable: list[Sidecar] = []
+    folder = Path(folder) if folder else None
+    if folder is None or not folder.is_dir():
+        return {}, []
+    for path in sorted(folder.iterdir()):
+        if path.suffix.lower() != ".xmp" or not path.is_file():
+            continue
+        sidecar = parse_sidecar(path.read_bytes(), path)
+        if sidecar.device_id is None:
+            unreadable.append(sidecar)
+        else:
+            by_device[sidecar.device_id].append(sidecar)
+    return dict(by_device), unreadable
 
 
 # ---------------------------------------------------------------------------
@@ -811,15 +1002,175 @@ def _labels(rows: Iterable[dict[str, Any]]) -> list[str]:
     return [_row_label(row) for row in _sorted_rows(rows)][:MAX_LISTED]
 
 
-def _fingerprint(db_changes: list[dict[str, Any]], cfg_changes: list[dict[str, Any]]) -> str:
+def _fingerprint(db_changes: list[dict[str, Any]], cfg_changes: list[dict[str, Any]],
+                 sidecar_changes: list[dict[str, Any]] = ()) -> str:
     payload = {"db": [[c["file_id"], c["colors_before"], c["colors_after"]] for c in db_changes],
                "cfg": [[c["index"], c["attribute"], c["before"], c["after"]] for c in cfg_changes]}
+    if sidecar_changes:
+        payload["xmp"] = [[s["device_id"], s["action"], s["file"], s["sha256_before"], s["bag_after"]]
+                          for s in sidecar_changes]
     return _sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
+def _bag(colors: int) -> list[int]:
+    """Collection indexes of a ``files.colors`` value, as a sidecar bag lists them."""
+    return [index for index in lib.COLLECTION_INDEXES if colors >> index & 1]
+
+
+SIDECAR_WRITES = ("update", "delete")
+_DB_ONLY_NOTE = ("no .xmp sidecar for this plugin, so only the db is changed (sidecar: none). In a test on "
+                 "Live 12.2.2, Live kept a collection added this way after a restart (tested once)")
+
+
+def _plan_sidecars(state: _State, resolver: _Resolver, before: dict[int, int], after: dict[int, int],
+                   db_changes: list[dict[str, Any]], clear_ghosts: bool, xmp_dir: Path | str | None,
+                   errors: list[str], warnings: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The ``.xmp`` changes that go with ``db_changes`` (annotated in place) and a sync report.
+
+    One sidecar per ``deviceId``: its bag follows the installed row of that id (ghost rows
+    that share it, i.e. stale duplicates, never decide it). With ``clear_ghosts``, sidecars
+    of ghost-only ids are emptied too, even when their db row has no collection left.
+    An empty bag means deleting the file, as Live does.
+    """
+    folder: Path | None = None
+    folder_error = None
+    try:
+        folder = Path(xmp_dir) if xmp_dir else sidecar_dir(state.sources.library_cfg)
+    except (LibraryDataError, OSError) as error:
+        folder_error = str(error)
+    index, unreadable = index_sidecars(folder)
+    rows_by_device: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in state.rows:
+        if row["is_plugin"] and row["device_id"]:
+            rows_by_device[row["device_id"]].append(row)
+
+    def owners(device: str) -> list[dict[str, Any]]:
+        rows = rows_by_device.get(device, [])
+        return [row for row in rows if row["status"] == "installed"] or rows
+
+    devices = {change["device_id"] for change in db_changes if change["device_id"]}
+    if clear_ghosts:
+        devices |= {row["device_id"] for row in resolver.ghosts
+                    if row["device_id"] in index and owners(row["device_id"])[0]["status"] != "installed"}
+    if devices:
+        if folder is None:
+            errors.append(f"Live's .xmp sidecar folder was not found ({folder_error}); refusing to write the "
+                          "db alone, because Live re-applies the sidecars at startup")
+        elif not folder.is_dir() and any(row["colors"] & COLLECTION_MASK for row in resolver.installed):
+            errors.append(f"the .xmp sidecar folder {folder} does not exist although installed plugins are in "
+                          "collections; refusing (wrong User Library?)")
+        if unreadable:
+            errors.append(f"{len(unreadable)} .xmp file(s) in {folder} cannot be read ("
+                          + "; ".join(f"{s.path.name}: {s.problem}" for s in unreadable[:5])
+                          + "); one could belong to a plugin being changed, refusing")
+
+    entries: dict[str, dict[str, Any]] = {}
+    for device in sorted(devices):
+        group = owners(device)
+        label = ", ".join(_labels(group))
+        installed = group[0]["status"] == "installed"
+        targets = {tuple(_bag(after[row["file_id"]])) for row in group}
+        files = index.get(device, [])
+        entry: dict[str, Any] = {
+            "device_id": device, "names": _labels(group), "file_ids": sorted(row["file_id"] for row in group),
+            "file": str(files[0].path) if len(files) == 1 else None, "action": "none",
+            "bag_before": [], "bag_after": list(next(iter(targets))),
+            "db_before": sorted({i for row in group for i in _bag(before[row["file_id"]])}),
+            "sha256_before": None, "sha256_after": None,
+        }
+        entries[device] = entry
+        if len(targets) > 1:
+            entry["action"] = "error"
+            errors.append(f"{label} share deviceId {device} but would end in different collections; "
+                          "one .xmp holds one bag and which row Live ties it to is unknown, refusing "
+                          "(give them the same collections, e.g. name both)")
+            continue
+        if len(files) > 1:
+            entry["action"] = "error"
+            errors.append(f"{label}: {len(files)} .xmp files have deviceId {device} ("
+                          + ", ".join(s.path.name for s in files) + "); which one Live reads is unknown, refusing")
+            continue
+        target = entry["bag_after"]
+        if not files:
+            if target and installed:
+                warnings.append(f"{label}: {_DB_ONLY_NOTE}")
+            continue
+        sidecar = files[0]
+        entry.update(bag_before=sidecar.bag, sha256_before=sidecar.sha256)
+        if sidecar.bag is None:
+            entry["action"] = "error"
+            errors.append(f"{label}: {sidecar.path.name} cannot be read ({sidecar.problem}); refusing to edit it")
+            continue
+        if installed and sidecar.bag != entry["db_before"]:
+            warnings.append(f"{label}: {sidecar.path.name} lists collections {sidecar.bag} but the db has "
+                            f"{entry['db_before']}; both will be {target} after applying")
+        if sidecar.bag == target:
+            entry["action"] = "unchanged"
+        elif not target:
+            entry["action"] = "delete"
+        else:
+            try:
+                entry.update(action="update", sha256_after=_sha256(render_sidecar(sidecar, target)))
+            except BrowserWriteError as error:
+                entry["action"] = "error"
+                errors.append(f"{label}: {error}")
+
+    for change in db_changes:
+        entry = entries.get(change["device_id"])
+        change.update(sidecar=entry["action"] if entry else "none", sidecar_file=entry and entry["file"],
+                      bag_before=entry["bag_before"] if entry else [], bag_after=entry["bag_after"] if entry else [])
+    changed = {change["device_id"] for change in db_changes}
+    sidecar_changes = [dict(entry, db_row_changed=entry["device_id"] in changed) for entry in entries.values()
+                       if entry["action"] != "unchanged" or entry["device_id"] in changed]
+    return sidecar_changes, _sidecar_report(folder, folder_error, index, unreadable, rows_by_device, resolver, before)
+
+
+def _sidecar_report(folder: Path | None, folder_error: str | None, index: dict[str, list[Sidecar]],
+                    unreadable: list[Sidecar], rows_by_device: dict[str, list[dict[str, Any]]],
+                    resolver: _Resolver, colors: dict[int, int]) -> dict[str, Any]:
+    """Read-only comparison of the sidecars with the db as it is now."""
+    in_sync, out_of_sync, db_only = 0, [], []
+    for row in _sorted_rows(resolver.installed):
+        files = index.get(row["device_id"], [])
+        db = _bag(colors[row["file_id"]])
+        if len(files) > 1:
+            continue
+        if not files:
+            if db:
+                db_only.append({"name": _row_label(row), "db": db})
+        elif files[0].bag == db:
+            in_sync += 1
+        else:
+            entry = {"name": _row_label(row), "file": files[0].path.name, "xmp": files[0].bag, "db": db}
+            # e.g. a renamed product scanned under both names: one sidecar, two rows
+            shared = [other for other in rows_by_device[row["device_id"]]
+                      if other is not row and other["status"] == "installed"]
+            if shared:
+                entry["shared_with"] = _labels(shared)
+            out_of_sync.append(entry)
+    ghosts, orphans = [], 0
+    for device, files in sorted(index.items()):
+        rows = rows_by_device.get(device, [])
+        if not rows:
+            orphans += len(files)
+        elif all(row["status"] != "installed" for row in rows):
+            ghosts += [{"name": ", ".join(_labels(rows)), "file": s.path.name, "xmp": s.bag,
+                        "db": sorted({i for row in rows for i in _bag(colors[row["file_id"]])})} for s in files]
+    return {
+        "folder": str(folder) if folder else None, "error": folder_error,
+        "exists": bool(folder and folder.is_dir()),
+        "files": sum(len(files) for files in index.values()) + len(unreadable),
+        "installed_in_sync": in_sync, "out_of_sync": out_of_sync[:MAX_LISTED], "db_only": db_only[:MAX_LISTED],
+        "ghost_sidecars": ghosts[:MAX_LISTED], "orphans": orphans,
+        "duplicates": [{"device_id": device, "files": [s.path.name for s in files]}
+                       for device, files in sorted(index.items()) if len(files) > 1],
+        "unreadable": [f"{s.path.name}: {s.problem}" for s in unreadable][:MAX_LISTED],
+    }
 
 
 def plan_organization(spec: Any, *, library_cfg: Path | str | None = None, files_db: Path | str | None = None,
                       plugins_db: Path | str | None = None, live_version: str | None = None,
-                      db_version: int | str | None = None) -> dict[str, Any]:
+                      db_version: int | str | None = None, xmp_dir: Path | str | None = None) -> dict[str, Any]:
     """Work out (without writing) what a declarative spec would change.
 
     ``spec``::
@@ -833,7 +1184,12 @@ def plan_organization(spec: Any, *, library_cfg: Path | str | None = None, files
     ``{"file_id": n}`` or ``{"top_by_use": n}``. A list instead of an object means
     ``set``. ``set`` governs installed plugins only: other items (samples, presets) and
     ghost rows in the collection are left as they are. ``clear_ghosts`` clears the
-    collection bits of ghost rows (rows are never deleted).
+    collection bits of ghost rows (rows are never deleted) and empties their ``.xmp``.
+
+    Every changed row also shows its ``.xmp`` sidecar: ``sidecar`` is ``update``,
+    ``delete`` (empty bag), ``unchanged``, ``none`` (no sidecar: db only) or ``error``,
+    with ``sidecar_file`` and ``bag_before``/``bag_after``. ``xmp_dir`` replaces the
+    sidecar folder found from ``Library.cfg``.
     """
     parsed = _parse_spec(spec)
     state = _load_state(library_cfg=library_cfg, files_db=files_db, plugins_db=plugins_db,
@@ -940,6 +1296,8 @@ def plan_organization(spec: Any, *, library_cfg: Path | str | None = None, files
             "collections_before": [state.names[i] for i in lib.COLLECTION_INDEXES if before[file_id] >> i & 1],
             "collections_after": [final_names[i] for i in lib.COLLECTION_INDEXES if after[file_id] >> i & 1],
         })
+    sidecar_changes, sidecar_report = _plan_sidecars(state, resolver, before, after, db_changes,
+                                                     parsed["clear_ghosts"], xmp_dir, errors, warnings)
 
     changed_indexes = sorted(set(targets) | set(cleared))
     collections = []
@@ -970,7 +1328,7 @@ def plan_organization(spec: Any, *, library_cfg: Path | str | None = None, files
         "errors": errors,
         "warnings": warnings,
         "sources": {"library_cfg": str(state.sources.library_cfg), "files_db": str(state.sources.files_db),
-                    "plugins_db": str(state.sources.plugins_db)},
+                    "plugins_db": str(state.sources.plugins_db), "xmp_dir": sidecar_report["folder"]},
         "spec": spec if not isinstance(spec, str) else json.loads(spec),
         "collections": collections,
         "ghosts_cleared": [
@@ -982,7 +1340,9 @@ def plan_organization(spec: Any, *, library_cfg: Path | str | None = None, files
         "top_by_use": resolver.ranking(),
         "db_changes": db_changes,
         "cfg_changes": cfg_changes,
-        "fingerprint": _fingerprint(db_changes, cfg_changes),
+        "sidecar_changes": sidecar_changes,
+        "sidecars": sidecar_report,
+        "fingerprint": _fingerprint(db_changes, cfg_changes, sidecar_changes),
     }
     plan["simulation"] = _simulation_text(plan)
     return plan
@@ -1014,9 +1374,26 @@ def _simulation_text(plan: dict[str, Any]) -> str:
             for item in plan["top_by_use"]))
     if plan["ghosts_cleared"]:
         lines.append(f"Ghost rows cleared from collections: {len(plan['ghosts_cleared'])} (rows kept in the db)")
-    lines.append(f"Writes: {len(plan['db_changes'])} row(s) in the Live-files db, "
+    report = plan["sidecars"]
+    if plan["sidecar_changes"] or report["out_of_sync"] or report["duplicates"]:
+        lines.append(f".xmp sidecars in {report['folder']}: {report['files']} file(s), "
+                     f"{report['installed_in_sync']} installed plugin(s) in sync with the db, "
+                     f"{len(report['out_of_sync'])} out of sync, {len(report['db_only'])} in the db only")
+    for entry in plan["sidecar_changes"]:
+        name = Path(entry["file"]).name if entry["file"] else "no .xmp"
+        what = {"update": f"{entry['bag_before']} -> {entry['bag_after']}",
+                "delete": f"{entry['bag_before']} -> deleted (empty bag, as Live does)",
+                "unchanged": f"{entry['bag_before']} unchanged",
+                "none": f"db only (sidecar: none), collections {entry['bag_after']}",
+                "error": "refused (see errors)"}[entry["action"]]
+        lines.append(f"  xmp {', '.join(entry['names'])}: {name} {what}"
+                     + ("" if entry["db_row_changed"] else " [db row already clear]"))
+    writes = [e for e in plan["sidecar_changes"] if e["action"] in SIDECAR_WRITES]
+    updated = sum(1 for e in writes if e["action"] == "update")
+    lines.append(f"Writes: {updated} .xmp updated and {len(writes) - updated} deleted (first), "
+                 f"{len(plan['db_changes'])} row(s) in the Live-files db, "
                  f"{len(plan['cfg_changes'])} edit(s) in Library.cfg."
-                 + ("" if plan["db_changes"] or plan["cfg_changes"] else " Nothing to change."))
+                 + ("" if plan["db_changes"] or plan["cfg_changes"] or writes else " Nothing to change."))
     lines.append("Applies only with Live closed; dry_run is the default.")
     return "\n".join(lines)
 
@@ -1080,9 +1457,32 @@ def _write_cfg_changes(path: Path, changes: list[dict[str, Any]]) -> None:
     atomic_write_bytes(path, _checked_cfg(_apply_edits(cfg.data, edits), expected, path))
 
 
-def _rollback(folder: Path) -> str:
+def _write_sidecars(entries: list[dict[str, Any]]) -> None:
+    """Update or delete the planned sidecars; every file is checked against its planned hash first."""
+    work = []
+    for entry in entries:
+        path = Path(entry["file"])
+        data = path.read_bytes() if path.is_file() else None
+        if data is None or _sha256(data) != entry["sha256_before"]:
+            raise BrowserWriteError(f"{path.name} changed since planning; nothing written")
+        new = None
+        if entry["action"] == "update":
+            new = render_sidecar(parse_sidecar(data, path), entry["bag_after"])
+            if _sha256(new) != entry["sha256_after"]:
+                raise BrowserWriteError(f"{path.name} would not be written as planned; nothing written")
+        elif entry["action"] != "delete":
+            raise BrowserWriteError(f"unexpected sidecar action {entry['action']!r}")
+        work.append((path, new))
+    for path, new in work:
+        if new is None:  # empty bag: the copy is in the backup, Live keeps no file for "no collection"
+            path.unlink()
+        else:
+            atomic_write_bytes(path, new)
+
+
+def _rollback(folder: Path, xmp_dir: Path | str | None = None) -> str:
     try:
-        restore_backup(folder, live_check=lambda: [], root=folder.parent, safety_backup=False)
+        restore_backup(folder, live_check=lambda: [], root=folder.parent, safety_backup=False, xmp_dir=xmp_dir)
         return f"the backup was restored automatically ({folder})"
     except Exception as error:  # noqa: BLE001 - report, the original error is raised
         return f"AUTOMATIC RESTORE FAILED ({error}); restore {folder} by hand with Live closed"
@@ -1093,8 +1493,10 @@ def apply_organization(plan: dict[str, Any], dry_run: bool = True, *, live_check
     """Apply a plan from :func:`plan_organization` (dry run by default).
 
     The spec is planned again from the current files and must produce exactly the same
-    changes (same rows, colours and names); otherwise nothing is written and the new plan
-    has to be reviewed. Live must be closed.
+    changes (same rows, colours, names and sidecar hashes); otherwise nothing is written
+    and the new plan has to be reviewed. Live must be closed. Order: backup (db,
+    Library.cfg and the sidecars that change), sidecars, db, Library.cfg, then every
+    file is read back.
     """
     if not isinstance(plan, dict) or "spec" not in plan or "fingerprint" not in plan:
         raise ValueError("pass the object returned by plan_organization")
@@ -1107,32 +1509,51 @@ def apply_organization(plan: dict[str, Any], dry_run: bool = True, *, live_check
     ensure_live_closed(live_check)
     sources = plan["sources"]
     fresh = plan_organization(plan["spec"], library_cfg=sources["library_cfg"], files_db=sources["files_db"],
-                              plugins_db=sources["plugins_db"])
+                              plugins_db=sources["plugins_db"], xmp_dir=sources.get("xmp_dir"))
     if fresh["errors"]:
         raise BrowserWriteError("planning again failed, nothing applied: " + "; ".join(fresh["errors"]))
     if fresh["fingerprint"] != plan["fingerprint"]:
         raise BrowserWriteError(
             "Live's files changed since this plan was made (now: " + str(len(fresh["db_changes"]))
-            + " db rows / " + str(len(fresh["cfg_changes"])) + " Library.cfg edits). Nothing applied; "
-            "make the plan again and review it.")
-    if not fresh["db_changes"] and not fresh["cfg_changes"]:
+            + " db rows / " + str(len(fresh["cfg_changes"])) + " Library.cfg edits / "
+            + str(sum(1 for e in fresh["sidecar_changes"] if e["action"] in SIDECAR_WRITES))
+            + " .xmp writes). Nothing applied; make the plan again and review it.")
+    sidecar_writes = [e for e in fresh["sidecar_changes"] if e["action"] in SIDECAR_WRITES]
+    if not fresh["db_changes"] and not fresh["cfg_changes"] and not sidecar_writes:
         return {"dry_run": False, "applied": False, "note": "Nothing to change.", "plan": fresh}
     cfg_path, db_path = Path(sources["library_cfg"]), Path(sources["files_db"])
-    targets = ([cfg_path] if fresh["cfg_changes"] else []) + ([db_path, _wal(db_path)] if fresh["db_changes"] else [])
-    folder = create_backup(targets, "organize_plugins", root=backup_dir_root)
+    xmp_dir = fresh["sources"]["xmp_dir"]
+    db_only = [{"device_id": e["device_id"], "names": e["names"]} for e in fresh["sidecar_changes"]
+               if e["action"] == "none" and e["bag_after"]]
+    targets = ([cfg_path] if fresh["cfg_changes"] else []) + ([db_path, _wal(db_path)] if fresh["db_changes"] else []) \
+        + [Path(e["file"]) for e in sidecar_writes]
+    folder = create_backup(targets, "organize_plugins", root=backup_dir_root,
+                           extra={"sidecar_dir": xmp_dir, "sidecars_not_written": db_only})
     try:
+        if sidecar_writes:  # first: Live re-applies them to the db when it starts
+            _write_sidecars(sidecar_writes)
         if fresh["db_changes"]:
             _write_colors(db_path, fresh["db_changes"])
         if fresh["cfg_changes"]:
             _write_cfg_changes(cfg_path, fresh["cfg_changes"])
     except Exception as error:
-        raise BrowserWriteError(f"writing failed ({error}); {_rollback(folder)}") from error
-    problems = _verify_applied(fresh, cfg_path, db_path)
+        raise BrowserWriteError(f"writing failed ({error}); {_rollback(folder, xmp_dir)}") from error
+    problems = _verify_applied(fresh, cfg_path, db_path, xmp_dir)
     verified = not problems
     return {
         "dry_run": False, "applied": True, "verified": verified,
         "backup_dir": str(folder),
         "rows_updated": len(fresh["db_changes"]), "library_cfg_edits": len(fresh["cfg_changes"]),
+        "sidecars_updated": sum(1 for e in sidecar_writes if e["action"] == "update"),
+        "sidecars_deleted": sum(1 for e in sidecar_writes if e["action"] == "delete"),
+        "rows": [{"file_id": c["file_id"], "name": c["name"], "format": c["format"], "status": c["status"],
+                  "collections_after": c["collections_after"], "sidecar": c["sidecar"],
+                  "sidecar_file": c["sidecar_file"], "bag_before": c["bag_before"], "bag_after": c["bag_after"]}
+                 for c in fresh["db_changes"]],
+        "sidecars_only": [{"names": e["names"], "sidecar": e["action"], "sidecar_file": e["file"],
+                           "bag_before": e["bag_before"], "bag_after": e["bag_after"]}
+                          for e in sidecar_writes if not e["db_row_changed"]],
+        "warnings": fresh["warnings"],
         "simulation": fresh["simulation"],
         "undo": f"restore_browser_backup with path {folder} (Live closed)",
         "note": "Open Live and check the browser." + ("" if verified else
@@ -1140,9 +1561,27 @@ def apply_organization(plan: dict[str, Any], dry_run: bool = True, *, live_check
     }
 
 
-def _verify_applied(plan: dict[str, Any], cfg_path: Path, db_path: Path) -> list[str]:
-    """Read both files back (read-only) and list anything that differs from the plan."""
+def _verify_applied(plan: dict[str, Any], cfg_path: Path, db_path: Path,
+                    xmp_dir: Path | str | None = None) -> list[str]:
+    """Read the db, Library.cfg and the sidecars back (read-only); list what differs from the plan."""
     problems = []
+    sidecars = [e for e in plan.get("sidecar_changes", []) if e["action"] in SIDECAR_WRITES + ("none",)]
+    if sidecars:
+        index, _unreadable = index_sidecars(xmp_dir or plan["sources"].get("xmp_dir"))
+        for entry in sidecars:
+            found = index.get(entry["device_id"], [])
+            names = ", ".join(entry["names"])
+            if entry["action"] == "update":
+                if [Path(s.path).name for s in found] != [Path(entry["file"]).name]:
+                    problems.append(f"{names}: expected only {Path(entry['file']).name}, found "
+                                    f"{[s.path.name for s in found]}")
+                elif found[0].bag != entry["bag_after"] or found[0].sha256 != entry["sha256_after"]:
+                    problems.append(f"{names}: {found[0].path.name} has collections {found[0].bag}, "
+                                    f"expected {entry['bag_after']}")
+            elif entry["action"] == "delete" and (found or Path(entry["file"]).exists()):
+                problems.append(f"{names}: {Path(entry['file']).name} still exists")
+            elif entry["action"] == "none" and found:
+                problems.append(f"{names}: a sidecar appeared ({found[0].path.name})")
     if plan["db_changes"]:
         now = _read_raw_colors(db_path)
         problems += [f"row {c['file_id']} ({c['name']}) has colors {now.get(c['file_id'])}, "

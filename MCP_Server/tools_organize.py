@@ -1,8 +1,9 @@
 """MCP tools that organize Live's browser offline: collections and saved-search labels.
 
-They edit ``Library.cfg`` and the ``Live-files`` db directly (see ``browser_writer``),
-never talking to Live. Writes only happen with Live closed and dry_run=false, after a
-verified backup; planning and dry runs never write.
+They edit ``Library.cfg``, the ``Live-files`` db and the per-plugin ``.xmp`` sidecars
+(User Library/Ableton Folder Info) directly (see ``browser_writer``), never talking to
+Live. Writes only happen with Live closed and dry_run=false, after a verified backup;
+planning and dry runs never write.
 """
 from __future__ import annotations
 
@@ -38,7 +39,13 @@ spec: {"collections": {"<name or index 1-7>": {"set": [items], "add": [items],
   and VST3 picks the VST3 (with a warning); other duplicates are refused. "remove"
   takes every format of the name.
 - clear_ghosts: clears the collection bits of ghost rows (plugins Live no longer
-  loads); the rows themselves are kept.
+  loads) and deletes their .xmp sidecars (backed up); the rows themselves are kept.
+- .xmp sidecars: Live also keeps each plugin's collections in
+  <User Library>/Ableton Folder Info/12/<uuid>.xmp and re-applies them when it starts,
+  so they change together with the db. An empty bag deletes the file (what Live itself
+  does). A plugin without a .xmp is changed in the db only (sidecar "none", with a
+  warning: Live kept such an addition in one test). Two .xmp files for the same
+  plugin are refused.
 """
 
 
@@ -83,23 +90,28 @@ def register(mcp) -> None:
 
         Shows, per collection, what enters, leaves and stays, renames, visibility
         changes, ghost rows cleared and item counts before/after, plus errors and
-        warnings (ambiguous or unknown names). Live may be open. To apply, use
-        organize_plugins: it only applies with Live closed; dry_run is the default.
+        warnings (ambiguous or unknown names). Each changed row also shows its .xmp
+        sidecar (file, bag before/after, and whether it is updated, deleted or absent),
+        and "sidecars" compares every installed plugin's .xmp with the db. Live may be
+        open. To apply, use organize_plugins:
+        it only applies with Live closed; dry_run is the default.
         """
         return await _run(browser_writer.plan_organization, spec)
 
     @_tool(mcp, "organize_plugins", _WRITES_FILES, _SPEC_HELP)
     async def organize_plugins(spec: Union[dict[str, Any], str], dry_run: bool = True) -> str:
-        """Organize Live's browser collections in bulk (Library.cfg + Live-files db).
+        """Organize Live's browser collections in bulk (.xmp sidecars + Live-files db + Library.cfg).
 
         Only applies with Live closed; dry_run is the default. With dry_run=true
         (default) nothing is written: the result is the plan (as in
         plan_plugin_organization) plus the Live processes running now. With
         dry_run=false and Live (and Ableton Index) closed: the spec is planned again and
-        must give the same changes; the files are backed up to
-        %LOCALAPPDATA%\\ableton-mcp-jj\\backups\\organizar-<date> (manifest with
-        SHA-256), written (one SQLite transaction; atomic Library.cfg replace) and
-        verified. Undo with restore_browser_backup.
+        must give the same changes; the db, Library.cfg and every .xmp that changes are
+        backed up to %LOCALAPPDATA%\\ableton-mcp-jj\\backups\\organizar-<date> (one
+        manifest with SHA-256); then the .xmp sidecars are written first (atomic, only
+        the bag lines change, an empty bag deletes the file), then the db (one SQLite
+        transaction) and Library.cfg (atomic), and everything is read back. Rows without
+        a .xmp are reported with sidecar "none". Undo with restore_browser_backup.
         """
         return await _run(_organize, spec, dry_run)
 
@@ -128,7 +140,8 @@ def register(mcp) -> None:
         Only applies with Live closed; dry_run is the default. dry_run=true lists what
         would be restored (and whether each file differs from the backup); dry_run=false
         verifies every copy against manifest.json, backs up the current files first and
-        puts the backup back (the db's -wal/-shm journal is reset with it).
+        puts the backup back (the db's -wal/-shm journal is reset with it; .xmp
+        sidecars that were deleted are recreated).
 
         Parameters:
         - path: a backup folder under %LOCALAPPDATA%\\ableton-mcp-jj\\backups

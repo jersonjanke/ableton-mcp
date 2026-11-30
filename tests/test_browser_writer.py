@@ -1,9 +1,10 @@
 """Browser organization writer (collections, labels, backup/restore), on synthetic fixtures only.
 
-Library.cfg, Live-files db and Live-plugins db are built in tmp_path with the layout of
-Live 12.2 (CRLF + tabs, WAL journal, an FTS4 table whose tokenizer only Live has). The
-Live process check is always injected; tasklist itself is only exercised with a fake
-``subprocess.run``. No user file is read or written.
+Library.cfg, Live-files db, Live-plugins db and the per-plugin .xmp sidecars are built in
+tmp_path with the layout of Live 12.2 (Library.cfg: CRLF + tabs; db: WAL journal and an
+FTS4 table whose tokenizer only Live has; .xmp: LF + spaces). The Live process check is
+always injected; tasklist itself is only exercised with a fake ``subprocess.run``. No
+user file is read or written.
 """
 import asyncio
 import hashlib
@@ -11,7 +12,9 @@ import json
 import re
 import sqlite3
 import subprocess
+import uuid
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import pytest
 from mcp.server.fastmcp import FastMCP
@@ -22,6 +25,7 @@ from MCP_Server import live_library as lib
 from MCP_Server import tools_organize
 
 REAL_PROCESS_CHECK = bw.running_live_processes
+REAL_SIDECAR_DIR = bw.sidecar_dir
 PLUG = lib.PLUGIN_FILE_TYPE
 FLDR = 0x666C6472  # 'fldr'
 WAV = 0x7761762D  # 'wav-'
@@ -142,6 +146,71 @@ PLUGIN_ROWS = [
 ]
 
 
+AMP, TONEX, SOLID, KONTAKT, PIGMENTS = ("device:vst3:audiofx:a001", "device:vst3:audiofx:a002",
+                                        "device:vst3:audiofx:a008", "device:vst3:instr:a009", "device:vst3:instr:a013")
+OLD_SYNTH, REMOVED_AMP, UNUSED_GHOST = ("device:vst3:instr:dead", "device:vst:audiofx:7001?n=RemovedAmp",
+                                        "device:vst3:audiofx:beef")
+ORPHAN = "device:vst3:audiofx:0ff0"
+
+# device_id -> (bag, written by "Updated by Ableton Index"). Installed rows in a collection
+# all have one (as on the real machine); Unused Ghost's db row is already clear (a db-only
+# write that Live never re-applied to a ghost); ORPHAN matches no db row.
+SIDECARS = {
+    AMP: ([1, 2], True),
+    TONEX: ([2], False),
+    "device:vst3:audiofx:a004": ([2], False),  # Archetype Nolly
+    "device:vst3:instr:a006": ([1, 3], False),  # EZdrummer 3 (VST3)
+    "device:vst:instr:6001?n=EZdrummer3": ([3], False),  # EZdrummer 3 (VST2)
+    SOLID: ([1, 6], True),
+    "device:vst3:audiofx:a010": ([7], False),  # Twin Verb (Vendor One)
+    PIGMENTS: ([5], False),
+    OLD_SYNTH: ([1, 5], False),
+    REMOVED_AMP: ([2], False),
+    UNUSED_GHOST: ([4], False),
+    ORPHAN: ([6], False),
+}
+_NAMES = uuid.UUID("12345678-1234-5678-1234-567812345678")  # Live's naming rule is unknown
+
+
+def xmp_name(device_id):
+    return f"{uuid.uuid5(_NAMES, device_id)}.xmp"
+
+
+def xmp_bytes(device_id, bag, updated=False):
+    """A sidecar exactly as Live 12.2.2 writes it (UTF-8, LF, spaces)."""
+    lines = [
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 5.6.0">',
+        '   <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+        '      <rdf:Description rdf:about=""',
+        '            xmlns:dc="http://purl.org/dc/elements/1.1/"',
+        '            xmlns:ablFR="https://ns.ableton.com/xmp/fs-resources/1.0/"',
+        '            xmlns:xmp="http://ns.adobe.com/xap/1.0/">',
+        "         <dc:format>application/vnd.ableton.plugin-device</dc:format>",
+        "         <ablFR:resource>plugin</ablFR:resource>",
+        "         <ablFR:platform>win</ablFR:platform>",
+        f"         <ablFR:deviceId>{escape(device_id)}</ablFR:deviceId>",
+        "         <ablFR:colors>",
+        "            <rdf:Bag>",
+        *[f"               <rdf:li>{index}</rdf:li>" for index in bag],
+        "            </rdf:Bag>",
+        "         </ablFR:colors>",
+        f"         <xmp:CreatorTool>{'Updated by ' if updated else ''}Ableton Index 12.2.2</xmp:CreatorTool>",
+        "         <xmp:CreateDate>2025-11-05T18:15:46-03:00</xmp:CreateDate>",
+        *(["         <xmp:MetadataDate>2026-11-26T20:25:18-03:00</xmp:MetadataDate>"] if updated else []),
+        "      </rdf:Description>",
+        "   </rdf:RDF>",
+        "</x:xmpmeta>",
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def make_sidecars(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    for device_id, (bag, updated) in SIDECARS.items():
+        (folder / xmp_name(device_id)).write_bytes(xmp_bytes(device_id, bag, updated))
+    return folder
+
+
 def make_files_db(path, rows=FILE_ROWS):
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
@@ -187,12 +256,22 @@ def env(tmp_path, monkeypatch):
     files_db = make_files_db(db_dir / "Live-files-12201.db")
     plugins_db = make_plugins_db(db_dir / "Live-plugins-1.db")
     backups = tmp_path / "Local" / "ableton-mcp-jj" / "backups"
+    xmp_dir = make_sidecars(tmp_path / "User Library" / "Ableton Folder Info" / "12")
     monkeypatch.setattr(lib, "preferences_root", lambda: prefs)
     monkeypatch.setattr(lib, "database_dir", lambda: db_dir)
     monkeypatch.setattr(bw, "backup_root", lambda: backups)
     monkeypatch.setattr(bw, "running_live_processes", lambda: [])
+    monkeypatch.setattr(bw, "sidecar_dir", lambda library_cfg=None: xmp_dir)
     return {"cfg": cfg, "files_db": files_db, "plugins_db": plugins_db, "db_dir": db_dir,
-            "backups": backups, "prefs": prefs, "tmp": tmp_path}
+            "backups": backups, "prefs": prefs, "tmp": tmp_path, "xmp_dir": xmp_dir}
+
+
+def sidecar(env, device_id):
+    return env["xmp_dir"] / xmp_name(device_id)
+
+
+def sidecar_files(env):
+    return {path.name: path.read_bytes() for path in env["xmp_dir"].iterdir()}
 
 
 def snapshot(*folders):
@@ -439,6 +518,12 @@ def test_apply_writes_both_files_and_preserves_everything_else(env):
     assert wal_entry["original"] == str(env["db_dir"] / "Live-files-12201.db-wal")
     assert wal_entry.get("absent") or wal_entry["sha256"] == sha(backup / "Live-files-12201.db-wal")
     assert not list(env["cfg"].parent.glob("*.mcp-tmp"))
+    # TONEX and one Twin Verb left their only collection: their sidecars went to the backup.
+    gone = {xmp_name(TONEX), xmp_name("device:vst3:audiofx:a010")}
+    assert gone <= set(entries) and not gone & set(sidecar_files(env))
+    assert {row["name"]: row["sidecar"] for row in result["rows"]} == {
+        "TONEX": "delete", "Archetype Gojira": "none", "Archetype Plini": "none", "Kontakt 7": "none",
+        "Twin Verb": "delete"}
     # The same changes, addressed by index now that "Guitarra" was renamed, are a no-op.
     same = {"collections": {"2": EDIT_SPEC["collections"]["Guitarra"], "4": {"visible": True}, "FX": ["Kontakt 7"]}}
     again = bw.apply_organization(bw.plan_organization(same), dry_run=False, live_check=lambda: [])
@@ -450,8 +535,10 @@ def test_apply_writes_both_files_and_preserves_everything_else(env):
 def test_verification_reports_differences(env):
     plan = bw.plan_organization(EDIT_SPEC)
     problems = bw._verify_applied(plan, env["cfg"], env["files_db"])
-    assert len(problems) == 7  # nothing was written: 5 rows and 2 Library.cfg attributes differ
+    # nothing was written: 5 rows, 2 Library.cfg attributes and 2 sidecars to delete differ
+    assert len(problems) == 9
     assert any("collection 2 DisplayName is 'Guitarra'" in p for p in problems)
+    assert f"TONEX (VST3): {xmp_name(TONEX)} still exists" in problems
 
 
 def test_clear_ghosts_keeps_the_rows(env):
@@ -515,6 +602,321 @@ def test_atomic_write_keeps_the_original_on_failure(tmp_path, monkeypatch):
     assert target.read_bytes() == b"new\r\n" and list(tmp_path.iterdir()) == [target]
 
 
+# --- .xmp sidecars --------------------------------------------------------------------------
+
+# Remove, move between collections, add to a plugin with a sidecar and add to one without.
+MOVE_SPEC = {"collections": {
+    "Guitarra": {"remove": ["AmpliTube 5", "TONEX"]},
+    "Mix & Master": {"add": ["TONEX", "Kontakt 7"]},
+    "FX": {"add": ["Solid EQ"]},
+}}
+
+
+def test_plan_shows_each_changed_rows_sidecar(env):
+    before = snapshot(env["tmp"])
+    plan = bw.plan_organization(MOVE_SPEC)
+    assert snapshot(env["tmp"]) == before
+    assert plan["ok"], plan["errors"]
+    rows = {change["name"]: change for change in plan["db_changes"]}
+    assert {name: (row["sidecar"], row["bag_before"], row["bag_after"]) for name, row in rows.items()} == {
+        "AmpliTube 5": ("update", [1, 2], [1]),  # removal
+        "TONEX": ("update", [2], [6]),  # moved from Guitarra to Mix & Master
+        "Solid EQ": ("update", [1, 6], [1, 6, 7]),  # addition
+        "Kontakt 7": ("none", [], [6]),  # addition without a sidecar
+    }
+    assert rows["TONEX"]["sidecar_file"] == str(sidecar(env, TONEX)) and rows["Kontakt 7"]["sidecar_file"] is None
+    assert any(w.startswith("Kontakt 7 (VST3): no .xmp sidecar") and "(sidecar: none)" in w
+               and "Live kept a collection added this way" in w for w in plan["warnings"])
+    assert plan["sources"]["xmp_dir"] == str(env["xmp_dir"])
+    assert f"xmp TONEX (VST3): {xmp_name(TONEX)} [2] -> [6]" in plan["simulation"]
+    assert "xmp Kontakt 7 (VST3): no .xmp db only (sidecar: none), collections [6]" in plan["simulation"]
+    assert "Writes: 3 .xmp updated and 0 deleted (first), 4 row(s) in the Live-files db" in plan["simulation"]
+
+
+def test_plan_reports_how_the_sidecars_match_the_db(env):
+    report = bw.plan_organization({})["sidecars"]
+    assert (report["folder"], report["exists"], report["files"]) == (str(env["xmp_dir"]), True, len(SIDECARS))
+    assert report["installed_in_sync"] == 8 and report["out_of_sync"] == [] and report["db_only"] == []
+    assert [(g["name"], g["xmp"], g["db"]) for g in report["ghost_sidecars"]] == [
+        ("Unused Ghost (VST3, ghost: not_installed)", [4], []),
+        ("Old Synth (VST3, ghost: not_installed)", [1, 5], [1, 5]),
+        ("Removed Amp (VST2, ghost: not_installed)", [2], [2]),
+    ]
+    assert report["orphans"] == 1 and report["duplicates"] == [] and report["unreadable"] == []
+
+    sidecar(env, PIGMENTS).write_bytes(xmp_bytes(PIGMENTS, [4, 5]))
+    connection = sqlite3.connect(env["files_db"])
+    connection.execute("UPDATE files SET colors = ? WHERE file_id = 108", (c(3),))  # Kontakt 7, db only
+    connection.commit()
+    connection.close()
+    plan = bw.plan_organization({"collections": {"FX": {"add": ["Pigments"]}}})
+    assert plan["ok"]
+    assert plan["sidecars"]["out_of_sync"] == [
+        {"name": "Pigments (VST3)", "file": xmp_name(PIGMENTS), "xmp": [4, 5], "db": [5]}]
+    assert plan["sidecars"]["db_only"] == [{"name": "Kontakt 7 (VST3)", "db": [3]}]
+    # The sidecar is rewritten to match the db after the change, with a warning.
+    assert any(f"{xmp_name(PIGMENTS)} lists collections [4, 5] but the db has [5]; both will be [5, 7]" in w
+               for w in plan["warnings"])
+    assert plan["db_changes"][0]["bag_before"] == [4, 5] and plan["db_changes"][0]["bag_after"] == [5, 7]
+
+
+def test_apply_writes_sidecars_before_the_db_and_keeps_every_other_byte(env, monkeypatch):
+    original = sidecar_files(env)
+    order = []
+    real_sidecars, real_colors = bw._write_sidecars, bw._write_colors
+
+    def write_sidecars(entries):
+        order.append("xmp")
+        real_sidecars(entries)
+
+    def write_colors(path, changes):
+        assert sidecar(env, TONEX).read_bytes() == xmp_bytes(TONEX, [6])  # already on disk
+        order.append("db")
+        real_colors(path, changes)
+
+    monkeypatch.setattr(bw, "_write_sidecars", write_sidecars)
+    monkeypatch.setattr(bw, "_write_colors", write_colors)
+    result = bw.apply_organization(bw.plan_organization(MOVE_SPEC), dry_run=False, live_check=lambda: [])
+    assert order == ["xmp", "db"]
+    assert result["applied"] and result["verified"], result["note"]
+    assert (result["rows_updated"], result["sidecars_updated"], result["sidecars_deleted"]) == (4, 3, 0)
+
+    # Only the <rdf:li> lines changed: CreatorTool "Updated by ...", MetadataDate, LF, spaces kept.
+    assert sidecar(env, AMP).read_bytes() == xmp_bytes(AMP, [1], updated=True)
+    assert sidecar(env, AMP).read_bytes() == original[xmp_name(AMP)].replace(
+        b"               <rdf:li>2</rdf:li>\n", b"")
+    assert sidecar(env, SOLID).read_bytes() == xmp_bytes(SOLID, [1, 6, 7], updated=True)
+    assert sidecar(env, TONEX).read_bytes() == xmp_bytes(TONEX, [6])
+    now = sidecar_files(env)
+    assert set(now) == set(original)  # nothing created (Kontakt 7 has none), no .mcp-tmp left
+    changed = {xmp_name(AMP), xmp_name(TONEX), xmp_name(SOLID)}
+    assert all(now[name] == data for name, data in original.items() if name not in changed)
+
+    assert colors(env["files_db"])[108] == c(6)  # Kontakt 7, db only
+    rows = {row["name"]: row for row in result["rows"]}
+    assert (rows["Kontakt 7"]["sidecar"], rows["Kontakt 7"]["sidecar_file"]) == ("none", None)
+    assert rows["AmpliTube 5"]["sidecar_file"] == str(sidecar(env, AMP))
+
+    backup = Path(result["backup_dir"])
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    entries = {entry["name"]: entry for entry in manifest["files"]}
+    assert {"Live-files-12201.db"} | changed <= set(entries)
+    for name in changed:
+        assert (backup / name).read_bytes() == original[name]
+        assert entries[name]["sha256"] == hashlib.sha256(original[name]).hexdigest()
+        assert entries[name]["original"] == str(env["xmp_dir"] / name)
+    assert manifest["sidecar_dir"] == str(env["xmp_dir"])
+    assert manifest["sidecars_not_written"] == [{"device_id": KONTAKT, "names": ["Kontakt 7 (VST3)"]}]
+
+    restored = bw.restore_backup(backup, live_check=lambda: [])
+    assert restored["restored"] and sidecar_files(env) == original and colors(env["files_db"])[108] == c()
+
+
+def test_empty_bag_deletes_the_sidecar_and_restore_recreates_it(env):
+    original = sidecar(env, TONEX).read_bytes()
+    plan = bw.plan_organization({"collections": {"Guitarra": {"remove": ["TONEX"]}}})
+    (change,) = plan["db_changes"]
+    assert (change["sidecar"], change["bag_before"], change["bag_after"]) == ("delete", [2], [])
+    assert "[2] -> deleted (empty bag, as Live does)" in plan["simulation"]
+    result = bw.apply_organization(plan, dry_run=False, live_check=lambda: [])
+    assert result["verified"] and result["sidecars_deleted"] == 1
+    assert not sidecar(env, TONEX).exists() and colors(env["files_db"])[101] == c()
+    backup = Path(result["backup_dir"])
+    assert (backup / xmp_name(TONEX)).read_bytes() == original
+
+    preview = bw.restore_backup(backup, dry_run=True, live_check=lambda: LIVE_OPEN)
+    assert {Path(a["file"]).name: a["action"] for a in preview["files"]}[xmp_name(TONEX)] == "recreate"
+    with pytest.raises(bw.LiveRunningError):
+        bw.restore_backup(backup, live_check=lambda: LIVE_OPEN)
+    assert not sidecar(env, TONEX).exists()
+    restored = bw.restore_backup(backup, live_check=lambda: [])
+    assert sidecar(env, TONEX).read_bytes() == original and colors(env["files_db"])[101] == c(2)
+    # The restore can be undone too: its safety backup records the sidecar as absent.
+    safety = json.loads((Path(restored["safety_backup"]) / "manifest.json").read_text(encoding="utf-8"))
+    assert {e["name"]: e.get("absent") for e in safety["files"]}[xmp_name(TONEX)] is True
+    bw.restore_backup(restored["safety_backup"], live_check=lambda: [], safety_backup=False)
+    assert not sidecar(env, TONEX).exists()
+
+
+def test_addition_without_a_sidecar_changes_the_db_only(env):
+    original = sidecar_files(env)
+    plan = bw.plan_organization({"collections": {"FX": {"add": ["Kontakt 7"]}}})
+    assert plan["ok"] and plan["db_changes"][0]["sidecar"] == "none"
+    result = bw.apply_organization(plan, dry_run=False, live_check=lambda: [])
+    assert result["applied"] and result["verified"]
+    assert [(r["name"], r["sidecar"], r["sidecar_file"], r["bag_after"]) for r in result["rows"]] == [
+        ("Kontakt 7", "none", None, [7])]
+    assert any("no .xmp sidecar" in w for w in result["warnings"])
+    assert sidecar_files(env) == original and colors(env["files_db"])[108] == c(7)
+    manifest = json.loads((Path(result["backup_dir"]) / "manifest.json").read_text(encoding="utf-8"))
+    assert not [e for e in manifest["files"] if e["name"].endswith(".xmp")]
+    # If Live writes a sidecar for it later, a restore warns that Live will re-apply it.
+    (env["xmp_dir"] / "11111111-2222-5333-8444-555555555555.xmp").write_bytes(xmp_bytes(KONTAKT, [7]))
+    preview = bw.restore_backup(result["backup_dir"], dry_run=True)
+    assert any(w.startswith("Kontakt 7 (VST3): was changed in the db only") for w in preview["warnings"])
+
+
+def test_two_sidecars_for_one_plugin_are_refused(env):
+    (env["xmp_dir"] / "11111111-2222-5333-8444-555555555555.xmp").write_bytes(sidecar(env, TONEX).read_bytes())
+    before = snapshot(env["tmp"])
+    plan = bw.plan_organization({"collections": {"Guitarra": {"remove": ["TONEX"]}}})
+    assert not plan["ok"]
+    assert "TONEX (VST3): 2 .xmp files have deviceId device:vst3:audiofx:a002" in plan["errors"][0]
+    assert plan["db_changes"][0]["sidecar"] == "error"
+    with pytest.raises(bw.BrowserWriteError, match="2 .xmp files have deviceId"):
+        bw.apply_organization(plan, dry_run=False, live_check=lambda: [])
+    assert snapshot(env["tmp"]) == before and not env["backups"].exists()
+    # A duplicate of a plugin that is not being changed is only reported.
+    other = bw.plan_organization({"collections": {"FX": {"add": ["Pigments"]}}})
+    assert other["ok"] and other["sidecars"]["duplicates"] == [{"device_id": TONEX, "files": sorted(
+        ["11111111-2222-5333-8444-555555555555.xmp", xmp_name(TONEX)])}]
+
+
+def test_clear_ghosts_also_removes_their_sidecars(env):
+    original = sidecar_files(env)
+    plan = bw.plan_organization({"clear_ghosts": True})
+    assert plan["ok"], plan["errors"]
+    actions = {tuple(e["names"]): (e["action"], e["bag_before"], e["db_row_changed"]) for e in plan["sidecar_changes"]}
+    assert actions == {
+        ("Old Synth (VST3, ghost: not_installed)",): ("delete", [1, 5], True),
+        ("Removed Amp (VST2, ghost: not_installed)",): ("delete", [2], True),
+        # db row already clear (an earlier db-only write): only the sidecar is left to remove
+        ("Unused Ghost (VST3, ghost: not_installed)",): ("delete", [4], False),
+        # stale duplicate of an installed plugin: the id's sidecar follows the installed row
+        ("Moved Comp (VST3)",): ("none", [], True),
+    }
+    assert "[db row already clear]" in plan["simulation"]
+    result = bw.apply_organization(plan, dry_run=False, live_check=lambda: [])
+    assert result["verified"] and result["sidecars_deleted"] == 3
+    assert [s["names"] for s in result["sidecars_only"]] == [["Unused Ghost (VST3, ghost: not_installed)"]]
+    gone = {xmp_name(OLD_SYNTH), xmp_name(REMOVED_AMP), xmp_name(UNUSED_GHOST)}
+    assert sidecar_files(env) == {name: data for name, data in original.items() if name not in gone}
+    assert bw.apply_organization(bw.plan_organization({"clear_ghosts": True}), dry_run=False,
+                                 live_check=lambda: [])["note"] == "Nothing to change."
+    bw.restore_backup(result["backup_dir"], live_check=lambda: [])
+    assert sidecar_files(env) == original
+
+
+def test_installed_rows_sharing_one_sidecar_must_stay_together(env):
+    # A renamed product scanned under both names (OB-Xa V / OP-Xa V on the real machine):
+    # two installed rows, one deviceId, one sidecar that matches only one of them.
+    connection = sqlite3.connect(env["files_db"])
+    connection.execute("INSERT INTO files (file_id, parent_id, file_type, name, colors, use_count, flags, "
+                       "device_type, device_arch, device_id) VALUES (117, 10, ?, 'Pigments Old', 1, 0, 3, 1, 16, ?)",
+                       (PLUG, PIGMENTS))
+    connection.commit()
+    connection.close()
+    connection = sqlite3.connect(env["plugins_db"])
+    connection.execute("INSERT INTO plugin_modules (module_id, path, arch, scanstate) "
+                       "VALUES (99, 'X:\\Old.vst3', 3, 1)")
+    connection.execute("INSERT INTO plugins (module_id, dev_identifier, name, vendor, version, subcategories, enabled) "
+                       "VALUES (99, ?, 'Pigments Old', 'Arturia', '1.0', 'Instrument', 1)", (PIGMENTS,))
+    connection.commit()
+    connection.close()
+    report = bw.plan_organization({})["sidecars"]
+    assert report["out_of_sync"] == [{"name": "Pigments Old (VST3)", "file": xmp_name(PIGMENTS), "xmp": [5],
+                                      "db": [], "shared_with": ["Pigments (VST3)"]}]
+    plan = bw.plan_organization({"collections": {"FX": {"add": ["Pigments"]}}})
+    assert not plan["ok"]
+    assert "Pigments (VST3), Pigments Old (VST3) share deviceId device:vst3:instr:a013" in plan["errors"][0]
+    plan = bw.plan_organization({"collections": {"Synths": {"remove": ["Pigments"]}}})  # both end with none
+    assert plan["ok"] and [e["action"] for e in plan["sidecar_changes"]] == ["delete"]
+
+
+def test_sidecar_changed_after_planning_is_refused(env):
+    plan = bw.plan_organization(MOVE_SPEC)
+    amp = sidecar(env, AMP)
+    amp.write_bytes(amp.read_bytes().replace(b"20:25:18", b"20:25:19"))  # e.g. Live touched it
+    before = snapshot(env["tmp"])
+    with pytest.raises(bw.BrowserWriteError, match="changed since this plan was made"):
+        bw.apply_organization(plan, dry_run=False, live_check=lambda: [])
+    # The write itself is guarded by the planned hash too, before anything is written.
+    stale = [dict(entry, sha256_before="0" * 64) for entry in plan["sidecar_changes"] if entry["action"] == "update"]
+    with pytest.raises(bw.BrowserWriteError, match="changed since planning"):
+        bw._write_sidecars(stale)
+    assert snapshot(env["tmp"]) == before and not env["backups"].exists()
+
+
+def test_failed_db_write_puts_the_sidecars_back(env, monkeypatch):
+    original, original_db = sidecar_files(env), sha(env["files_db"])
+
+    seen = []
+
+    def broken(path, changes):
+        seen.append(sidecar(env, TONEX).exists())  # the sidecars were written first
+        raise OSError("database is locked")
+
+    monkeypatch.setattr(bw, "_write_colors", broken)
+    with pytest.raises(bw.BrowserWriteError, match="restored automatically"):
+        bw.apply_organization(bw.plan_organization({"collections": {"Guitarra": {"remove": ["AmpliTube 5", "TONEX"]}}}),
+                              dry_run=False, live_check=lambda: [])
+    assert seen == [False]
+    assert sidecar_files(env) == original and sha(env["files_db"]) == original_db
+
+
+def test_sidecar_that_cannot_be_edited_is_refused(env):
+    amp = sidecar(env, AMP)
+    amp.write_bytes(amp.read_bytes().replace(b"<rdf:li>1</rdf:li>\n               <rdf:li>2</rdf:li>",
+                                             b"<rdf:li>1</rdf:li><rdf:li>2</rdf:li>"))
+    spec = {"collections": {"Guitarra": {"remove": ["AmpliTube 5"]}}}
+    plan = bw.plan_organization(spec)
+    assert not plan["ok"] and "not laid out as Live writes it; refusing to edit it" in plan["errors"][0]
+    amp.write_bytes(xmp_bytes(AMP, [1, 9]))
+    plan = bw.plan_organization(spec)
+    assert not plan["ok"] and "unexpected collection values ['1', '9']" in plan["errors"][0]
+    amp.write_bytes(xmp_bytes(AMP, [1, 2]))
+    (env["xmp_dir"] / "broken.xmp").write_bytes(b"<x:xmpmeta")
+    plan = bw.plan_organization(spec)
+    assert not plan["ok"] and "cannot be read (broken.xmp: not valid UTF-8 XML" in plan["errors"][0]
+    assert bw.plan_organization({})["ok"]  # nothing to write: only reported
+    assert bw.plan_organization({})["sidecars"]["unreadable"][0].startswith("broken.xmp")
+
+
+def test_sidecar_parsing_and_rendering():
+    device_id = "device:vst:audiofx:1?n=Rock&Roll"
+    data = xmp_bytes(device_id, [3])
+    assert b"n=Rock&amp;Roll" in data
+    parsed = bw.parse_sidecar(data, "a.xmp")
+    assert (parsed.device_id, parsed.bag, parsed.problem) == (device_id, [3], None)
+    assert bw.render_sidecar(parsed, [7, 1, 3]) == xmp_bytes(device_id, [1, 3, 7])
+    with pytest.raises(bw.BrowserWriteError):
+        bw.render_sidecar(parsed, [])  # an empty bag is a deletion, never an empty file
+    crlf = bw.parse_sidecar(data.replace(b"\n", b"\r\n"), "b.xmp")
+    assert bw.render_sidecar(crlf, [2]) == xmp_bytes(device_id, [2]).replace(b"\n", b"\r\n")
+
+
+def test_sidecar_dir_follows_the_user_library_of_library_cfg(tmp_path, monkeypatch):
+    library = tmp_path / "Music" / "User Library"
+    library.mkdir(parents=True)
+    cfg = tmp_path / "Roaming" / "Ableton" / "Live 12.2.2" / "Preferences" / "Library.cfg"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_bytes(LIBRARY_CFG.replace(b'\t\t\t\t<ProjectName Value="User Library" />',
+                                        f'\t\t\t\t<ProjectPath Value="{library.parent}" />\r\n'
+                                        f'\t\t\t\t<ProjectName Value="User Library" />'.encode()))
+    assert REAL_SIDECAR_DIR(cfg) == library / "Ableton Folder Info" / "12"
+    cfg.write_bytes(LIBRARY_CFG)  # no location in Library.cfg: the installer's discovery decides
+    default = tmp_path / "Documents" / "Ableton" / "User Library"
+    monkeypatch.setattr(bw, "discover_user_library_remote_script_dirs", lambda: [default / "Remote Scripts"])
+    assert REAL_SIDECAR_DIR(cfg) == default / "Ableton Folder Info" / "12"
+    monkeypatch.setattr(bw, "discover_user_library_remote_script_dirs", lambda: [])
+    with pytest.raises(lib.LibraryDataError, match="No Ableton User Library"):
+        REAL_SIDECAR_DIR(cfg)
+
+
+def test_missing_sidecar_folder_is_refused(env, monkeypatch):
+    monkeypatch.setattr(bw, "sidecar_dir", lambda library_cfg=None: env["tmp"] / "Elsewhere" / "12")
+    plan = bw.plan_organization({"collections": {"FX": {"add": ["Kontakt 7"]}}})
+    assert not plan["ok"] and "does not exist although installed plugins are in collections" in plan["errors"][0]
+
+    def nowhere(library_cfg=None):
+        raise lib.LibraryDataError("No Ableton User Library found")
+
+    monkeypatch.setattr(bw, "sidecar_dir", nowhere)
+    plan = bw.plan_organization({"collections": {"FX": {"add": ["Kontakt 7"]}}})
+    assert not plan["ok"] and "sidecar folder was not found" in plan["errors"][0]
+    assert bw.plan_organization({})["ok"]
+
+
 # --- backup and restore ---------------------------------------------------------------
 
 def test_restore_round_trip_resets_the_journal(env):
@@ -565,7 +967,8 @@ def test_restore_refuses_bad_backups(env):
 
     victim = env["tmp"] / "victim.txt"
     victim.write_text("keep me")
-    for name, original in (("victim.txt", victim), ("Library.cfg", env["tmp"] / "Library.cfg")):
+    for name, original in (("victim.txt", victim), ("Library.cfg", env["tmp"] / "Library.cfg"),
+                           (xmp_name(TONEX), env["tmp"] / xmp_name(TONEX))):
         rogue = env["backups"] / f"organizar-rogue-{name}"
         rogue.mkdir()
         (rogue / name).write_text("payload")
@@ -761,6 +1164,8 @@ def test_tools_are_registered_with_clear_descriptions(mcp):
         assert "only applies with live closed; dry_run is the default" in description.lower()
         assert "user_prompt" not in tools[name].inputSchema.get("properties", {})
     assert "top_by_use" in tools["organize_plugins"].description
+    for name in ("plan_plugin_organization", "organize_plugins", "restore_browser_backup"):
+        assert ".xmp" in tools[name].description
 
 
 def test_tools_plan_and_dry_run_write_nothing(env, mcp):
@@ -779,17 +1184,19 @@ def test_tools_plan_and_dry_run_write_nothing(env, mcp):
 
 
 def test_tools_apply_and_restore(env, mcp, monkeypatch):
-    original_cfg = env["cfg"].read_bytes()
+    original_cfg, original_xmp = env["cfg"].read_bytes(), sidecar_files(env)
     monkeypatch.setattr(bw, "running_live_processes", lambda: LIVE_OPEN)
     with pytest.raises(ToolError, match="Live must be closed"):
         call(mcp, "organize_plugins", spec=EDIT_SPEC, dry_run=False)
+    assert sidecar_files(env) == original_xmp
     monkeypatch.setattr(bw, "running_live_processes", lambda: [])
     applied = call(mcp, "organize_plugins", spec=EDIT_SPEC, dry_run=False)
-    assert applied["applied"] and applied["verified"]
+    assert applied["applied"] and applied["verified"] and applied["sidecars_deleted"] == 2
     preview = call(mcp, "restore_browser_backup", path=applied["backup_dir"])
     assert preview["dry_run"] and env["cfg"].read_bytes() != original_cfg
     restored = call(mcp, "restore_browser_backup", path=applied["backup_dir"], dry_run=False)
     assert restored["restored"] and env["cfg"].read_bytes() == original_cfg
+    assert sidecar_files(env) == original_xmp
 
 
 def test_server_registers_organize_tools():
