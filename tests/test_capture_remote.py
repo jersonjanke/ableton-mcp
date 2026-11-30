@@ -846,6 +846,66 @@ def test_cancel_stops_and_restores_and_is_idempotent(rs):
     assert again["result"]["state"] == "cancelled"
 
 
+def test_cancel_settles_a_playhead_that_runs_past_the_stop(rs):
+    # Live 12.2.2 (30/11/2026): after a cancel the restored playhead read 16.0427 instead of 16.0, two
+    # 512-sample buffers later, inside the 0.05-beat tolerance; the verify pass must put it back exactly.
+    rig = make_rig(rs)
+    song = rig.song
+    before = state_of(song)
+    rig.start(start_beat=0.0, end_beat=16.0)
+    for _ in range(5):
+        rig.tick()
+    drift = {"left": 1}
+
+    def veto(owner, name, value):
+        if owner is song and name == "current_song_time" and ("stop_playing",) in song.log and drift["left"]:
+            drift["left"] -= 1
+            object.__setattr__(song, "current_song_time", value + 1024 / 48000.0 * song.tempo / 60.0)
+            return True
+        return False
+
+    song.veto = veto
+    result, error = rig.settle(rig.command("cancel_capture"))
+    assert error is None and result["state"] == "cancelled" and drift["left"] == 0
+    assert result["restore"]["rollback_complete"] is True
+    assert song.current_song_time == before["current_song_time"]
+    assert state_of(song) == before
+
+
+@pytest.mark.parametrize("parked", [16.0, 30.0])
+def test_restore_waits_for_the_playhead_to_rest_after_the_stop(rs, parked):
+    # Live 12.2.2 (30/11/2026): is_playing turns False at once but the audio engine moves the playhead a few
+    # buffers more. A 0-16 capture with the cursor parked at 16.0 skipped the restore ("close enough") and the
+    # cursor then rested at 16.0853; restoring before the playhead rests would be undone the same way.
+    rig = make_rig(rs)
+    song = rig.song
+    object.__setattr__(song, "current_song_time", parked)
+    before = state_of(song)
+    stop, tick = song.stop_playing, song.tick
+    coast = {"ticks": 0}
+
+    def coasting_stop():
+        stop()
+        coast["ticks"] = 4
+
+    def coasting_tick(seconds):
+        tick(seconds)
+        if coast["ticks"]:
+            coast["ticks"] -= 1
+            object.__setattr__(song, "current_song_time", song.current_song_time + 0.03)
+
+    object.__setattr__(song, "stop_playing", coasting_stop)
+    object.__setattr__(song, "tick", coasting_tick)
+    rig.start(start_beat=0.0, end_beat=16.0)
+    job = rig.run_out()
+    assert job.state == "done", job.error
+    for _ in range(6):
+        rig.tick()  # anything still coasting would show now
+    assert job.restore["rollback_complete"] is True, job.restore
+    assert song.current_song_time == parked
+    assert state_of(song) == before
+
+
 def test_cancel_during_count_in(rs):
     rig = make_rig(rs)
     rig.song.count_in_duration = 3  # four bars

@@ -68,7 +68,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.0+jj.5"
+SCRIPT_VERSION = "1.9.0+jj.6"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -1474,6 +1474,7 @@ CAPTURE_SETUP_TICKS = 80       # start_capture request budget (setup + rollback)
 CAPTURE_CANCEL_TICKS = 80      # cancel_capture waits for the teardown
 CAPTURE_REPORT_TICKS = 10      # ticks start_capture waits for count-in/recording after firing
 CAPTURE_STOP_TICKS = 30        # ticks the teardown waits for the transport to stop
+CAPTURE_SETTLE_TICKS = 10      # ticks the teardown waits for the stopped playhead to stop moving
 CAPTURE_START_GRACE_S = 5.0    # recording must begin within count-in + this
 CAPTURE_STALL_S = 2.0          # playhead frozen this long while playing
 CAPTURE_POSITION_TOLERANCE = 0.05  # beats
@@ -1586,6 +1587,8 @@ class _CaptureJob(object):
         self.teardown = None
         self.stop_requested = False
         self.stop_ticks = 0
+        self.settle_pos = None
+        self.settle_ticks = 0
         self.restore = {"restored": [], "skipped": [], "failures": [], "rollback_complete": None}
         self.created_at = _command_clock()
         self.finished_at = None
@@ -1928,6 +1931,14 @@ class _CaptureJob(object):
                 if self.stop_ticks <= CAPTURE_STOP_TICKS:
                     return
                 self.restore["failures"].append({"field": "transport", "message": "The transport did not stop"})
+            if self.started_transport and self.settle_ticks < CAPTURE_SETTLE_TICKS:
+                # is_playing turns False at once, but Live's audio engine moves the playhead a few more
+                # buffers (16.0 -> 16.0853 after the restore on 30/11/2026). Restore it only once it rests.
+                pos = capture_number(capture_read(song, "current_song_time"), 6)
+                if self.settle_pos is None or pos != self.settle_pos:
+                    self.settle_pos = pos
+                    self.settle_ticks += 1
+                    return
             slot = self.recording_slot() if self.fired and self.track_alive() else None
             if slot is not None and self.slot_recording(slot) and self.stop_ticks < CAPTURE_STOP_TICKS:
                 self.stop_ticks += 1
@@ -1989,8 +2000,9 @@ class _CaptureJob(object):
         try:
             current = getattr(owner, attr)
             if attr == "current_song_time":
-                # Playback itself moves the playhead: restore unless the user moved it.
-                if capture_matches(current, entry["original"], entry["tolerance"]):
+                # Playback itself moves the playhead: restore unless the user moved it. "Close enough" is not
+                # enough: a 0-16 capture with the cursor parked at 16.0 stopped at 16.0853 (30/11/2026).
+                if abs(current - entry["original"]) <= 1e-6:
                     return
                 if capture_read(self.song, "is_playing", False):
                     return self.skip(label, "the transport is running")
@@ -2039,7 +2051,13 @@ class _CaptureJob(object):
             self.restore["failures"].append({"field": "capture_track", "message": "The temporary track is still in the set"})
         for entry in self.restored:
             try:
-                ok = capture_matches(getattr(entry["owner"], entry["attr"]), entry["original"], entry["tolerance"])
+                current = getattr(entry["owner"], entry["attr"])
+                ok = capture_matches(current, entry["original"], entry["tolerance"])
+                if (ok and entry["attr"] == "current_song_time" and not capture_read(song, "is_playing", False)
+                        and abs(current - entry["original"]) > 1e-6):
+                    # Live's audio thread runs a couple of buffers past the stop and carried the restored
+                    # playhead along (16.0 -> 16.0427 beats = 1024 samples on 30/11/2026): put it back exactly.
+                    setattr(entry["owner"], entry["attr"], entry["original"])
             except Exception:
                 ok = False
             if ok:
