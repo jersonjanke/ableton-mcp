@@ -113,7 +113,7 @@ Tamanhos: **P** ≤ meio dia · **M** 1–2 sessões · **G** 3+ sessões.
 
 ### Fase 0: Fundação (pré-requisito de tudo)
 
-- [ ] **0.1 Coexistir com o 1.8.1** (M)
+- [x] **0.1 Coexistir com o 1.8.1** (M): instalado em 30/11, `AbletonMCP_JJ` no slot 5 (9878) e AbletonMCP no slot 4 (9877), os dois respondendo.
   - Remote Script com nome próprio: pasta `Remote Scripts\AbletonMCP_JJ` e porta
     **9878** (`DEFAULT_PORT`), com leitura opcional de porta de um arquivo
     `port.txt` ao lado do script.
@@ -150,7 +150,7 @@ Tamanhos: **P** ≤ meio dia · **M** 1–2 sessões · **G** 3+ sessões.
   que no Windows deixa dois processos abrirem a mesma porta. Trocar por
   `SO_EXCLUSIVEADDRUSE` no Windows, para não roubar a 9877 do 1.8.1 por engano.
   Herdado do upstream.
-- [ ] **0.4 Sonda da LOM (só leitura, ferramenta de dev)** (P)
+- [x] **0.4 Sonda da LOM (só leitura, ferramenta de dev)** (P): rodada no Live em 30/11; resultados na seção 5.
   - `lom_probe(path)`: lista atributos e métodos de um objeto (`song`,
     `song.tracks[0]`, `…devices[1]`, `application.browser`), sem chamar nada.
   - Usar para confirmar no 12.2.2: `Song.move_device`, `Track.delete_device`,
@@ -158,7 +158,7 @@ Tamanhos: **P** ≤ meio dia · **M** 1–2 sessões · **G** 3+ sessões.
     / `selected_preset_index`, `Browser.colors`, `Browser.preview_item`,
     `Clip.automation_envelope`, `Song.capture_midi`, `Song.tap_tempo`, `Song.undo`.
   - Registrar a tabela de resultados neste arquivo (seção 5).
-- [ ] **0.5 Fumaça no Live real** (P)
+- [x] **0.5 Fumaça no Live real** (P): ok em 30/11; ver a seção 5.
   - Set de teste; só leitura: `get_session_info`, `get_tracks_overview`,
     `search_browser("EZdrummer", category="plugins")` (D6), `get_device_chain`,
     `get_mixer_state`.
@@ -492,10 +492,47 @@ Isso vira a ferramenta `maintenance_window(plano)` depois que as peças existire
 
 ---
 
-## 5. Resultados da sonda da LOM (Live 12.2.2): preencher no item 0.4
+## 5. Resultados da sonda da LOM (Live 12.2.2), rodada em 30/11/2026
+
+Rodada pelo `lom_check_apis` no Live real, com o fork no slot 5 (porta 9878). Das APIs
+verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
+(`sonda/lom_check_apis.json`).
 
 | API | Existe? | Observação |
 |---|---|---|
+| `Song.move_device(device, target, position)` | ✅ | 3.3 (device na posição) viável |
+| `Track.View.device_insert_mode` | ✅ | alternativa: inserir relativo à seleção |
+| `Track.delete_device(index)` | ✅ | 2.7 |
+| `Track.create_midi_clip(start, length)` (Arrangement) | ✅ | 2.8: criar clip em posição |
+| `Track.create_audio_clip(path, pos)` / `ClipSlot.create_audio_clip(path)` | ✅ | importar áudio |
+| `Track.duplicate_clip_to_arrangement` / `Track.delete_clip` | ✅ | 2.8 |
+| `Track.take_lanes` | ✅ | 4.2 viável |
+| `PluginDevice.presets` / `selected_preset_index` | ✅ | **Piano V3 (VST3): lista com 1 item só.** Trocar preset de VST3 Arturia pela API não serve; testar VST2 e outros (3.1) |
+| `Browser.colors` / `preview_item` / `stop_preview` | ✅ | 3C.1 pela LOM; prévia de som |
+| `Clip.automation_envelope` / `clear_envelope` | ✅ | 2.9 |
+| `Clip.apply_note_modifications` | ✅ | |
+| `Song.capture_midi` / `tap_tempo` / `capture_and_insert_scene` | ✅ | 2.5 |
+| `Song.undo` / `redo` / `can_undo` / `can_redo` | ✅ | 2.3 |
+| `Song.create_return_track` / `delete_return_track` | ✅ | 2.6 |
+| `Song.re_enable_automation` / `set_or_delete_cue` | ✅ | |
+| **Captura (1.1):** `ClipSlot.fire(record_length, launch_quantization, force_legato)` | ✅ | o nome do parâmetro é **`launch_quantization` (int)**, não `launch_quantized` |
+| **Captura:** `Song.trigger_session_record(record_length)` | ✅ | plano B do 1.1 |
+| **Captura:** `Song.start_time`, `back_to_arranger`, `record_mode`, `count_in_duration` (0 = None, 1 = 1 bar, 2 = 2, 3 = 4) | ✅ | |
+| **Captura:** `Clip.file_path` / `sample_length` / `is_recording`, `ClipSlot.is_recording` | ✅ | |
+| **Captura:** entrada "Resampling" em `available_input_routing_types` | ✅ | nomes: Resampling, faixas, Main, No Input |
+| `Application.open_dialog_count` / `press_current_dialog_button` | ✅ | **novo:** detectar e fechar o diálogo modal que trava o MCP (aviso de demo etc.). Virar item |
+| `Track.insert_device` | ❌ | só no 12.3+ |
+| `Song.is_modified` | ❌ | o 3B.1 não sabe se o set está salvo; perguntar a ele |
+| `RackDevice.insert_chain` | ❌ | |
+
+**Fumaça (0.5), só leitura:**
+- `get_session_info` (2 faixas, 2 retornos), `get_tracks_overview`, `get_device_chain`
+  (Archetype Cory Wong, Tuner), `get_mixer_state(master)` e `get_transport`: ok,
+  com ~300 ms por comando.
+- `search_browser` achou **EZdrummer 3** e **Archetype Gojira** na categoria plugins
+  (~1,5 s). Fecha a dor D6.
+
+---|---|---|
 | `Song.move_device` | ? | |
 | `Track.delete_device` | ? | |
 | `Track.create_midi_clip` (Arrangement) | ? | |
@@ -555,3 +592,21 @@ Isso vira a ferramenta `maintenance_window(plano)` depois que as peças existire
     Live. 3B.4a, 3C.1 (+3.4) e 3.5 prontos. Spike 3B.3 viável. Desenho 1.1 pronto.
   - Pendente: aprovação do commit, instalação do `AbletonMCP_JJ` (aprovação), 0.5 e
     a sonda no Live real com ele.
+- 30/11/2026, **testes com o Live**:
+  - Fork instalado em `Remote Scripts\AbletonMCP_JJ`; a pasta `AbletonMCP` ficou com os
+    mesmos hashes.
+  - Ele escolheu o JJ no slot 4, onde estava o 1.8.1. Corrigido pela tela, com
+    permissão: AbletonMCP no slot 4 e AbletonMCP_JJ no slot 5 (o slot 1 guarda as portas
+    antigas do Launchkey). `doctor` ok; 9877 e 9878 respondendo.
+  - MCP `AbletonMCP-dev` registrado em escopo local da pasta do repo.
+  - **3B.4b e 3C.2 PASSARAM**, com o Live fechado e backup em
+    `%LOCALAPPDATA%\ableton-mcp-jj\backups\experimento-20261130-120201`:
+    - `AutoAssignTrackColor` true→false (1 byte) apareceu Off nas Settings;
+    - "FX" renomeada para "FX (teste MCP)" pelo `Library.cfg`;
+    - Acid V entrou em Synths pelo `Live-files` db.
+    - O Live abriu sem zerar nada (Launchkey slot 2, ASIO da SSL na lista).
+  - O "audio engine is off" daquela hora era a SSL 2+ desconectada, sem relação com o teste.
+  - Sonda e fumaça: ver a seção 5.
+  - **Pendente:** desfazer as 3 mudanças de teste (ou ele mantém o Acid V); commit e
+    instalação da onda 2 (`integracao-onda-2`: batch/undo + configure_plugin, 709 ✓,
+    script `1.9.0+jj.2`).
