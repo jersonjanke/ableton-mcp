@@ -151,6 +151,13 @@ INTEGRATION_COMMANDS = {
     # Developer introspection: what this Live build exposes. Never mutates.
     "lom_probe": ("_cmd_lom_probe", False),
     "lom_check_apis": ("_cmd_lom_check_apis", False),
+
+    # Resample capture (item 1.1). cancel_capture is a read command on purpose:
+    # it must pass the capture write lock and any safety policy, it never
+    # writes itself, and the job's teardown opens its own undo step.
+    "start_capture": ("_cmd_start_capture", True),
+    "get_capture_status": ("_cmd_get_capture_status", False),
+    "cancel_capture": ("_cmd_cancel_capture", False),
 }
 SCRIPT_CAPABILITIES += sorted(INTEGRATION_COMMANDS)
 
@@ -1437,6 +1444,693 @@ class _BatchRun(object):
         raise CommandFailure("batch_failed", message, report)
 
 
+# ── Resample capture (item 1.1, docs/design-captura.md) ──────────────────────
+#
+# Live's API cannot render audio, so a capture records the Main output inside
+# Live: a temporary audio track with input "Resampling" records into its first
+# Session slot (ClipSlot.fire(record_length=...)) while the transport plays the
+# Arrangement from start_beat. Arrangement Record stays off, so no other track,
+# armed or auto-armed (Track.implicit_arm), can record anything.
+#
+# A capture outlives any request deadline, so it is a job advanced from
+# update_display() rather than one DeferredOperation. Its teardown (stop, delete
+# the temporary track, compare-and-set restore of what the setup changed) runs
+# here, so Live restores itself even if the MCP server goes away.
+#
+# Based on ideas and tests from PR ahujasid/ableton-mcp#143 (Erik Jacobs, MIT):
+# the Resampling lookup, monitoring Off, the arrangement-end default and the
+# teardown on disconnect. The state machine, preconditions and restore are new.
+
+CAPTURE_TRACK_PREFIX = "MCP Resample"
+# The ears analysis reads at most ~62.5 s of 48 kHz stereo; longer takes are refused.
+CAPTURE_MAX_SECONDS = 60.0
+CAPTURE_MAX_TAIL_BEATS = 64.0
+CAPTURE_MAX_TRACKS = 1024
+CAPTURE_MAX_SLOTS = 256
+CAPTURE_METHODS = ("slot", "session_record")
+CAPTURE_START_FIELDS = frozenset(("start_beat", "end_beat", "tail_beats", "return_to_arrangement", "method"))
+CAPTURE_TERMINAL_STATES = ("done", "failed", "cancelled", "aborted")
+CAPTURE_SETUP_TICKS = 80       # start_capture request budget (setup + rollback)
+CAPTURE_CANCEL_TICKS = 80      # cancel_capture waits for the teardown
+CAPTURE_REPORT_TICKS = 10      # ticks start_capture waits for count-in/recording after firing
+CAPTURE_STOP_TICKS = 30        # ticks the teardown waits for the transport to stop
+CAPTURE_START_GRACE_S = 5.0    # recording must begin within count-in + this
+CAPTURE_STALL_S = 2.0          # playhead frozen this long while playing
+CAPTURE_POSITION_TOLERANCE = 0.05  # beats
+CAPTURE_MONITOR_OFF = 2
+CAPTURE_COUNT_IN_BARS = {0: 0, 1: 1, 2: 2, 3: 4}
+CAPTURE_UNDO_NOTE = ("Live's undo history holds the capture's setup and cleanup steps. The set is already restored: "
+                     "do not press Undo to revert the capture, it would bring the temporary '" + CAPTURE_TRACK_PREFIX
+                     + "' track back.")
+CAPTURE_NOTES = ("Measured after the Main fader and the Main devices (what Export delivers).",
+                 "Anything audible on the Main output while recording is captured: browser previews when Cue and "
+                 "Main share outputs, live inputs monitored In, playing the keyboard on an auto-armed track.")
+
+
+def capture_number(value, digits=3):
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round(value, digits) if math.isfinite(value) else None
+
+
+def capture_text(value, limit=256):
+    try:
+        return str(value)[:limit]
+    except Exception:
+        return None
+
+
+def capture_read(owner, attr, default=None):
+    """Read a LOM property; a missing, failing or callable attribute gives default."""
+    if owner is None:
+        return default
+    try:
+        value = getattr(owner, attr)
+    except Exception:
+        return default
+    return default if callable(value) else value
+
+
+def capture_no_quantization():
+    """Live.Song.Quantization.q_no_q when the Live module is importable, else its value 0."""
+    quantization = getattr(getattr(lom_live_module(), "Song", None), "Quantization", None)
+    return getattr(quantization, "q_no_q", 0)
+
+
+def capture_resampling_choice(options):
+    """The "Resampling" input routing option: by display name, else the single rebounce category."""
+    named = [o for o in options if capture_text(capture_read(o, "display_name", "")) == "Resampling"]
+    if len(named) == 1:
+        return named[0]
+    category_enum = getattr(getattr(lom_live_module(), "Track", None), "RoutingTypeCategory", None)
+    rebounce = getattr(category_enum, "rebounce", None)
+    if rebounce is None:
+        return None
+    by_category = [o for o in options if capture_read(o, "category") == rebounce]
+    return by_category[0] if len(by_category) == 1 else None
+
+
+def capture_matches(current, expected, tolerance=None):
+    if tolerance is not None:
+        return abs(float(current) - float(expected)) <= tolerance
+    return values_equal(current, expected)
+
+
+class _CaptureJob(object):
+    """One resample capture: setup, recording and teardown, advanced once per display tick.
+
+    States: preparing -> armed (slot fired) -> counting_in -> recording -> finishing
+    (transport stopping) -> restoring -> done | failed | cancelled | aborted.
+    Every exit goes through the teardown. It restores a field only while the field
+    still holds the value the setup wrote (compare-and-set): a change made in Live
+    during the capture wins and is listed under restore.skipped.
+    """
+
+    def __init__(self, script, job_id, request, snapshot):
+        self.script = script
+        self.song = script._song
+        self.job_id = job_id
+        self.track_name = "%s %s" % (CAPTURE_TRACK_PREFIX, job_id[:6])
+        self.start_beat = request["start_beat"]
+        self.end_beat = request["end_beat"]
+        self.length = self.end_beat - self.start_beat
+        self.method = request["method"]
+        self.return_to_arrangement = request["return_to_arrangement"]
+        self.snapshot = snapshot
+        self.tempo = snapshot["tempo"]
+        self.estimated_s = self.length * 60.0 / self.tempo
+        self.count_in_s = snapshot["count_in_bars"] * snapshot["bar_beats"] * 60.0 / self.tempo
+        self.state = "preparing"
+        self.phase = "configure"
+        self.state_ticks = 0
+        self.track = self.slot = None
+        self.writes = []          # setup writes to restore, in restore order
+        self.pending = []         # writes awaiting readback on the next tick
+        self.restored = []        # restores awaiting readback on the next tick
+        self.warnings = [dict(w) for w in snapshot["warnings"]]
+        self.partial = self.tainted = False
+        self.error = None
+        self.outcome = None
+        self.cancel_requested = False
+        self.outer_undo_open = True   # start_capture's request holds an undo step until it closes
+        self.fired = self.started_transport = self.session_record_triggered = False
+        self.playhead_moved = False
+        self.session_baseline = None
+        self.fired_at = self.rec_start_beat = self.rec_start_at = None
+        self.last_beat = self.last_at = self.moved_at = None
+        self.current_beat = None
+        self.progress = 0.0
+        self.file = None
+        self.cpu = {"average_max": None, "peak_max": None}
+        self.teardown = None
+        self.stop_requested = False
+        self.stop_ticks = 0
+        self.restore = {"restored": [], "skipped": [], "failures": [], "rollback_complete": None}
+        self.created_at = _command_clock()
+        self.finished_at = None
+
+    # -- bookkeeping ---------------------------------------------------------
+
+    @property
+    def active(self):
+        return self.state not in CAPTURE_TERMINAL_STATES
+
+    def set_state(self, state):
+        if state != self.state:
+            self.state = state
+            self.state_ticks = 0
+
+    def warn(self, code, message):
+        if all(w["code"] != code for w in self.warnings):
+            self.warnings.append({"code": code, "message": message})
+
+    def track_alive(self):
+        if self.track is None:
+            return False
+        try:
+            return any(same_live_object(t, self.track) for t in self.song.tracks)
+        except Exception:
+            return False
+
+    def write(self, label, owner, attr, value, restore=True, tolerance=None, check=None):
+        """Write one setup field; restore=True fields are put back by the teardown."""
+        original = getattr(owner, attr)
+        entry = {"label": label, "owner": owner, "attr": attr, "original": original, "written": value,
+                 "tolerance": tolerance, "check": check}
+        if restore:
+            if capture_matches(original, value, tolerance):
+                return
+            self.writes.append(entry)
+        self.pending.append(entry)
+        setattr(owner, attr, value)
+
+    def verify_pending(self):
+        bad = []
+        for entry in self.pending:
+            try:
+                current = getattr(entry["owner"], entry["attr"])
+                ok = entry["check"](current) if entry["check"] else capture_matches(
+                    current, entry["written"], entry["tolerance"])
+            except Exception:
+                ok = False
+            entry["verified"] = ok
+            if not ok:
+                bad.append(entry["label"])
+        self.pending = []
+        return bad
+
+    def fail(self, code, message, outcome="failed", partial=False):
+        if self.error is None:
+            self.error = {"code": code, "message": message}
+        if self.state in ("finishing", "restoring"):
+            self.restore["failures"].append({"field": code, "message": message})
+            return
+        if partial and self.fired:
+            self.partial = True
+        self.outcome = outcome
+        self.begin_teardown()
+
+    def begin_teardown(self):
+        self.set_state("finishing")
+        self.teardown = "stop"
+
+    # -- per tick ------------------------------------------------------------
+
+    def advance(self):
+        if not self.active:
+            return
+        self.state_ticks += 1
+        try:
+            if self.cancel_requested and self.state not in ("finishing", "restoring"):
+                self.fail("cancelled", "Capture cancelled on request", "cancelled", partial=True)
+            elif self.state == "preparing":
+                self.prepare()
+            elif self.state in ("armed", "counting_in", "recording"):
+                self.record()
+        except Exception as error:
+            self.fail("capture_error", "Unexpected error: " + capture_text(error, 200), partial=True)
+        if self.state in ("finishing", "restoring"):
+            phase = self.teardown
+            try:
+                self.teardown_step()
+            except Exception as error:
+                self.restore["failures"].append({"field": phase or "teardown", "message": capture_text(error, 200)})
+                following = {"stop": "remove", "remove": "verify"}.get(phase)
+                if following:
+                    self.set_state("restoring")
+                    self.teardown = following
+                else:
+                    self.finish()
+
+    def prepare(self):
+        song = self.song
+        if self.phase == "configure":
+            if not self.track_alive():
+                self.track = None
+                return self.fail("capture_track_deleted", "The temporary capture track disappeared during setup")
+            if not self.track.clip_slots:
+                return self.fail("no_clip_slot", "The temporary track has no clip slot (the set needs a scene)")
+            self.slot = self.track.clip_slots[0]
+            self.write("track_name", self.track, "name", self.track_name, restore=False)
+            options = list(self.track.available_input_routing_types)[:CAPTURE_MAX_SLOTS]
+            choice = capture_resampling_choice(options)
+            if choice is None:
+                return self.fail("resampling_unavailable", "Live offers no 'Resampling' input on the new audio track")
+            routing_name = capture_text(choice.display_name)
+            self.write("input_routing_type", self.track, "input_routing_type", choice, restore=False,
+                       check=lambda current: capture_text(capture_read(current, "display_name")) == routing_name)
+            self.write("monitoring_off", self.track, "current_monitoring_state", CAPTURE_MONITOR_OFF, restore=False)
+            volume = self.track.mixer_device.volume
+            self.write("volume_silent", volume, "value", float(volume.min), restore=False)
+            for track, index, name in self.snapshot["armed"]:
+                if self.script._safe_arm(track):
+                    self.write("arm:%d:%s" % (index, name), track, "arm", False)
+            self.write("loop", song, "loop", False)
+            self.write("metronome", song, "metronome", False)
+            self.write("start_time", song, "start_time", self.start_beat, tolerance=CAPTURE_POSITION_TOLERANCE)
+            self.write("current_song_time", song, "current_song_time", self.start_beat,
+                       tolerance=CAPTURE_POSITION_TOLERANCE)
+            if self.return_to_arrangement and capture_read(song, "back_to_arranger", False):
+                self.write("back_to_arranger", song, "back_to_arranger", False, restore=False)
+            view = capture_read(song, "view")
+            if self.method == "session_record":
+                self.write("selected_scene", view, "selected_scene", song.scenes[0])
+                # Restored by restore_selection(): deleting the track moves the selection anyway.
+                self.write("selected_track", view, "selected_track", self.track, restore=False)
+            elif view is not None and not same_live_object(capture_read(view, "selected_track"), self.track):
+                # Auto-Arm (Launchkey) follows the selection: selecting the capture track takes the
+                # implicit arm off the user's MIDI track (D8). restore_selection() gives it back.
+                try:
+                    view.selected_track = self.track
+                except Exception as error:
+                    self.warn("selection_unchanged", "Could not select the capture track: " + capture_text(error, 120))
+            self.phase = "verify_setup"
+            return
+        if self.phase == "verify_setup":
+            bad = self.verify_pending()
+            if bad:
+                code = "start_position_mismatch" if set(bad) & set(("start_time", "current_song_time")) else "setup_readback_mismatch"
+                return self.fail(code, "Live did not keep the setup value(s): " + ", ".join(bad))
+            self.write("arm_capture_track", self.track, "arm", True, restore=False)
+            self.phase = "verify_arm"
+            return
+        bad = self.verify_pending()
+        if bad:
+            return self.fail("arm_failed", "The temporary capture track could not be armed")
+        if capture_read(self.slot, "will_record_on_start") is False:
+            return self.fail("slot_not_ready", "Live reports that firing the capture slot would not record")
+        if capture_read(song, "is_playing", False):
+            return self.fail("transport_running", "Playback was started during the setup")
+        history = self.script._history_state()
+        if history["recording"] is not False:
+            return self.fail("recording_armed", "Arrangement or Session Record was switched on during the setup")
+        implicit = [capture_text(t.name) for t in list(song.tracks)[:CAPTURE_MAX_TRACKS]
+                    if not same_live_object(t, self.track) and capture_read(t, "implicit_arm", False)]
+        if self.method == "session_record":
+            armed = [capture_text(t.name) for t in song.tracks if not same_live_object(t, self.track)
+                     and self.script._safe_arm(t)] + implicit
+            if armed:
+                return self.fail("other_tracks_armed", "Session Record would also record on: " + ", ".join(armed[:8]))
+        elif implicit:
+            self.warn("implicit_arm_kept", "Still auto-armed while capturing (cannot record in this mode; the "
+                      "keyboard would be heard): " + ", ".join(implicit[:8]))
+        self.fire()
+
+    def fire(self):
+        self.fired = self.started_transport = True
+        self.fired_at = _command_clock()
+        self.phase = None
+        self.set_state("armed")
+        if self.method == "session_record":
+            self.session_record_triggered = True
+            self.song.trigger_session_record(self.length)
+        else:
+            self.slot.fire(record_length=self.length, launch_quantization=capture_no_quantization(),
+                           force_legato=False)
+
+    def recording_slot(self):
+        if self.method == "slot":
+            return self.slot
+        for slot in list(self.track.clip_slots)[:CAPTURE_MAX_SLOTS]:
+            if capture_read(slot, "is_recording", False) or capture_read(slot, "has_clip", False):
+                return slot
+        return None
+
+    def slot_recording(self, slot):
+        if slot is None:
+            return False
+        value = capture_read(slot, "is_recording")
+        if value is not None:
+            return bool(value)
+        return bool(capture_read(slot, "has_clip", False) and capture_read(capture_read(slot, "clip"), "is_recording", False))
+
+    def observe(self, song):
+        """Interference that does not stop the capture: taint it and warn."""
+        if capture_read(song, "loop", False):
+            self.tainted = True
+            self.warn("loop_reenabled", "Loop was switched on during the capture; the Arrangement may have wrapped")
+        if capture_read(song, "metronome", False):
+            self.tainted = True
+            self.warn("metronome_reenabled", "The metronome was switched on during the capture; the click may be in the file")
+        tempo = capture_number(capture_read(song, "tempo"), 6)
+        if tempo is not None and abs(tempo - self.tempo) > 1e-3:
+            self.warn("tempo_changed", "Tempo changed during the capture (%.3f -> %.3f BPM); the beat range is still exact" % (self.tempo, tempo))
+        app = None
+        try:
+            app = self.script.application()
+        except Exception:
+            pass
+        for key, attr in (("average_max", "average_process_usage"), ("peak_max", "peak_process_usage")):
+            value = capture_number(capture_read(app, attr), 4)
+            if value is not None and (self.cpu[key] is None or value > self.cpu[key]):
+                self.cpu[key] = value
+        peak = self.cpu["peak_max"]
+        if peak is not None and peak >= (95.0 if peak > 1.5 else 0.95):
+            self.warn("possible_dropouts", "Live's CPU load peaked at %s during the capture; listen for dropouts" % peak)
+
+    def record(self):
+        song, now = self.song, _command_clock()
+        if not self.track_alive():
+            self.track = None
+            return self.fail("capture_track_deleted", "The temporary capture track was deleted during the capture",
+                             "aborted", partial=True)
+        session_record = bool(capture_read(song, "session_record", False))
+        if self.session_baseline is None:
+            # Whatever firing the capture slot itself did to the Session Record button.
+            self.session_baseline = session_record
+        if capture_read(song, "record_mode", False) or (self.method == "slot" and session_record and not self.session_baseline):
+            return self.fail("user_started_recording", "Arrangement or Session Record was switched on during the "
+                             "capture; stopped to protect the set", "aborted", partial=True)
+        self.observe(song)
+        slot = self.recording_slot()
+        recording = self.slot_recording(slot)
+        playing = bool(capture_read(song, "is_playing", False))
+        beat = capture_number(capture_read(song, "current_song_time"), 6)
+        self.current_beat = beat
+        if self.state in ("armed", "counting_in"):
+            if not recording and not capture_read(slot, "has_clip", False):
+                if capture_read(song, "is_counting_in", False):
+                    self.set_state("counting_in")
+                if now - self.fired_at > self.count_in_s + CAPTURE_START_GRACE_S:
+                    return self.fail("recording_not_started", "Recording did not start within %.1f s of firing the "
+                                     "slot (audio engine off or interface disconnected?)"
+                                     % (self.count_in_s + CAPTURE_START_GRACE_S), "aborted")
+                return
+            self.slot = slot
+            self.set_state("recording")
+            self.rec_start_beat, self.rec_start_at = beat, now
+            self.last_beat, self.last_at, self.moved_at = beat, now, now
+            allowed = 1.0 + (now - self.fired_at) * self.tempo / 60.0
+            if recording and beat is not None and not -CAPTURE_POSITION_TOLERANCE <= beat - self.start_beat <= allowed:
+                self.warn("start_position_uncertain", "Recording was first seen at beat %.3f, expected about %.3f"
+                          % (beat, self.start_beat))
+            if recording:
+                return
+            # The whole take ended between two ticks: settle it below.
+        if beat is not None:
+            self.progress = max(0.0, min(1.0, (beat - self.start_beat) / self.length))
+        if not recording:
+            self.slot = slot
+            self.read_clip()
+            recorded = (self.file or {}).get("length_beats")
+            if playing or (recorded is not None and recorded >= self.length - CAPTURE_POSITION_TOLERANCE):
+                self.progress = 1.0
+                self.outcome = "done"
+                return self.begin_teardown()
+            return self.fail("stopped_early", "Playback stopped at beat %s, before the capture end (%s); the file is partial"
+                             % (beat, self.end_beat), "aborted", partial=True)
+        if not playing:
+            return self.fail("stopped_early", "Playback stopped at beat %s, before the capture end (%s)"
+                             % (beat, self.end_beat), "aborted", partial=True)
+        if beat is not None and self.last_beat is not None:
+            delta = beat - self.last_beat
+            expected = (now - self.last_at) * (capture_number(capture_read(song, "tempo"), 6) or self.tempo) / 60.0
+            if delta < -CAPTURE_POSITION_TOLERANCE or delta > expected + 1.0:
+                self.playhead_moved = True
+                return self.fail("playhead_moved", "The playhead jumped from beat %.3f to %.3f during the capture"
+                                 % (self.last_beat, beat), "aborted", partial=True)
+            if delta > 1e-6:
+                self.moved_at = now
+            elif now - self.moved_at > CAPTURE_STALL_S:
+                return self.fail("transport_stalled", "The playhead has not moved for %.0f s while playing" % CAPTURE_STALL_S,
+                                 "aborted", partial=True)
+        if now - self.fired_at > 1.5 * self.estimated_s + self.count_in_s + 10.0:
+            return self.fail("overrun", "The capture ran far past its estimated %.1f s" % self.estimated_s,
+                             "aborted", partial=True)
+        self.last_beat, self.last_at = beat, now
+
+    def read_clip(self):
+        slot = self.slot
+        if slot is None or not capture_read(slot, "has_clip", False):
+            return
+        clip = capture_read(slot, "clip")
+        if clip is None:
+            return
+        path = capture_read(clip, "file_path")
+        length = capture_read(clip, "sample_length")
+        self.file = {
+            "path": capture_text(path, 4096) if path else None,
+            "sample_rate": capture_number(capture_read(clip, "sample_rate"), 3),
+            "sample_length": int(length) if isinstance(length, (int, float)) and not isinstance(length, bool)
+                             and math.isfinite(length) else None,
+            "length_beats": capture_number(capture_read(clip, "length"), 6),
+            "is_recording": bool(capture_read(clip, "is_recording", False)),
+        }
+
+    # -- teardown ------------------------------------------------------------
+
+    def teardown_step(self):
+        song = self.song
+        if self.teardown == "stop":
+            if self.started_transport and capture_read(song, "is_playing", False):
+                if not self.stop_requested:
+                    self.stop_requested = True
+                    song.stop_playing()
+                self.stop_ticks += 1
+                if self.stop_ticks <= CAPTURE_STOP_TICKS:
+                    return
+                self.restore["failures"].append({"field": "transport", "message": "The transport did not stop"})
+            slot = self.recording_slot() if self.fired and self.track_alive() else None
+            if slot is not None and self.slot_recording(slot) and self.stop_ticks < CAPTURE_STOP_TICKS:
+                self.stop_ticks += 1
+                return
+            if slot is not None:
+                self.slot = slot
+                self.read_clip()
+            self.set_state("restoring")
+            self.teardown = "remove"
+            return
+        if self.teardown == "remove":
+            self.teardown = "verify"
+            self.remove_and_restore()
+            return
+        if self.teardown == "verify":
+            return self.verify_restore()
+        if self.teardown == "verify_bta":
+            if capture_read(song, "back_to_arranger", False):
+                self.restore["failures"].append({"field": "back_to_arranger", "message": "Back to Arrangement is still lit"})
+            else:
+                self.restore["restored"].append("back_to_arranger")
+            self.finish()
+
+    def skip(self, label, reason):
+        self.restore["skipped"].append({"field": label, "reason": reason})
+
+    def remove_and_restore(self):
+        song = self.song
+        begin, end = getattr(song, "begin_undo_step", None), getattr(song, "end_undo_step", None)
+        undo = not self.outer_undo_open and callable(begin) and callable(end)
+        if undo:
+            begin()
+        try:
+            view = capture_read(song, "view")
+            selection = self.selection_before_delete(view)
+            if self.track_alive():
+                try:
+                    if self.script._safe_arm(self.track):
+                        self.track.arm = False
+                except Exception as error:
+                    self.restore["failures"].append({"field": "capture_track_arm", "message": capture_text(error, 200)})
+                try:
+                    self.script._owned_track_cleanup(self.track)
+                except Exception as error:
+                    self.restore["failures"].append({"field": "capture_track", "message": capture_text(error, 200)})
+            if (self.session_record_triggered or self.session_baseline) and capture_read(song, "session_record", False):
+                entry = {"label": "session_record", "owner": song, "attr": "session_record", "original": False,
+                         "written": True, "tolerance": None, "check": None}
+                self.restore_entry(entry)
+            for entry in self.writes:
+                self.restore_entry(entry)
+            self.restore_selection(view, selection)
+        finally:
+            if undo:
+                end()
+
+    def restore_entry(self, entry):
+        label, owner, attr = entry["label"], entry["owner"], entry["attr"]
+        try:
+            current = getattr(owner, attr)
+            if attr == "current_song_time":
+                # Playback itself moves the playhead: restore unless the user moved it.
+                if capture_matches(current, entry["original"], entry["tolerance"]):
+                    return
+                if capture_read(self.song, "is_playing", False):
+                    return self.skip(label, "the transport is running")
+                if self.playhead_moved:
+                    return self.skip(label, "the playhead was moved during the capture")
+            elif not capture_matches(current, entry["written"], entry["tolerance"]):
+                if capture_matches(current, entry["original"], entry["tolerance"]) and not entry.get("verified"):
+                    return  # the setup write never took effect
+                return self.skip(label, "changed during the capture (now %s)" % capture_text(current, 64))
+            setattr(owner, attr, entry["original"])
+            self.restored.append(entry)
+        except Exception as error:
+            self.skip(label, "unavailable: " + capture_text(error, 120))
+
+    def selection_before_delete(self, view):
+        """Which selections still hold the setup's side effect (the new track, its clip) or the original."""
+        result = {}
+        clip = capture_read(self.slot, "clip") if self.slot is not None and capture_read(self.slot, "has_clip", False) else None
+        for attr, ours in (("selected_track", self.track), ("detail_clip", clip)):
+            original = self.snapshot.get(attr)
+            current = capture_read(view, attr)
+            if original is None:
+                continue
+            result[attr] = (current is None or same_live_object(current, original)
+                            or (ours is not None and same_live_object(current, ours)))
+        return result
+
+    def restore_selection(self, view, selection):
+        for attr, unchanged in selection.items():
+            label, original = attr, self.snapshot[attr]
+            if not unchanged:
+                self.skip(label, "changed during the capture")
+                continue
+            if same_live_object(capture_read(view, attr), original):
+                continue
+            try:
+                setattr(view, attr, original)
+                self.restored.append({"label": label, "owner": view, "attr": attr, "original": original,
+                                      "tolerance": None})
+            except Exception as error:
+                self.skip(label, "unavailable: " + capture_text(error, 120))
+
+    def verify_restore(self):
+        song = self.song
+        if self.track is not None and self.track_alive():
+            self.restore["failures"].append({"field": "capture_track", "message": "The temporary track is still in the set"})
+        for entry in self.restored:
+            try:
+                ok = capture_matches(getattr(entry["owner"], entry["attr"]), entry["original"], entry["tolerance"])
+            except Exception:
+                ok = False
+            if ok:
+                self.restore["restored"].append(entry["label"])
+            else:
+                self.restore["failures"].append({"field": entry["label"], "message": "restore readback mismatch"})
+        self.restored = []
+        if not self.snapshot["back_to_arranger"] and capture_read(song, "back_to_arranger", False):
+            detached = [capture_text(t.name) for t in list(song.tracks)[:CAPTURE_MAX_TRACKS]
+                        if capture_read(t, "back_to_arranger", False)]
+            if detached:
+                self.skip("back_to_arranger", "tracks left the Arrangement during the capture: " + ", ".join(detached[:8]))
+                self.warn("arrangement_detached_by_user", "Back to Arrangement stays lit: " + ", ".join(detached[:8]))
+            else:
+                song.back_to_arranger = False
+                self.teardown = "verify_bta"
+                return
+        self.finish()
+
+    def finish(self):
+        self.restore["rollback_complete"] = not self.restore["failures"]
+        if self.restore["failures"]:
+            self.warn("restore_incomplete", "Some setup changes could not be verified as restored; check the set "
+                      "(restore.failures)")
+        changed = self.script._capture_mixer_changes(self.snapshot["fingerprint"])
+        if changed:
+            self.warn("mixer_changed_during_capture", "Volume, mute or solo changed during the capture on: "
+                      + ", ".join(changed[:8]))
+        self.finished_at = _command_clock()
+        self.teardown = None
+        self.set_state(self.outcome or "failed")
+
+    def teardown_now(self, code, message):
+        """Synchronous best-effort teardown, for disconnect(): no ticks are left to verify."""
+        if self.error is None:
+            self.error = {"code": code, "message": message}
+        if self.outcome is None:
+            self.outcome = "aborted"
+            self.partial = self.fired
+        song = self.song
+        steps = []
+        if self.started_transport and capture_read(song, "is_playing", False):
+            steps.append(("transport", song.stop_playing))
+        steps.append(("read_clip", self.read_clip))
+        steps.append(("remove", self.remove_and_restore))
+        for name, step in steps:
+            try:
+                step()
+            except Exception as error:
+                self.restore["failures"].append({"field": name, "message": capture_text(error, 200)})
+        self.restore["restored"].extend(entry["label"] for entry in self.restored)
+        self.restored = []
+        self.restore["unverified"] = True
+        self.restore["rollback_complete"] = None if not self.restore["failures"] else False
+        self.finished_at = _command_clock()
+        self.teardown = None
+        self.set_state(self.outcome)
+
+    # -- reports -------------------------------------------------------------
+
+    def start_report(self):
+        """start_capture's DeferredOperation step: wait for the setup, then report or raise."""
+        if self.active and (not self.fired or self.state == "armed" and self.state_ticks < CAPTURE_REPORT_TICKS):
+            return _WAIT_FOR_TICK
+        if self.fired:
+            return self.status()
+        error = self.error or {"code": "capture_failed", "message": "Capture setup failed"}
+        complete = self.restore["rollback_complete"]
+        raise CommandFailure(error["code"], "%s; setup rolled back%s" % (
+            error["message"], "" if complete else " INCOMPLETELY (check the set; see restore.failures)"),
+            {"job_id": self.job_id, "rollback_complete": complete, "restore": self.restore,
+             "warnings": self.warnings})
+
+    def request_closed(self, failed):
+        """start_capture's request ended: its undo step closes now; a failed request cancels the capture."""
+        self.outer_undo_open = False
+        if failed and self.active:
+            self.cancel_requested = True
+
+    def status(self):
+        snap = self.snapshot
+        now = self.finished_at or _command_clock()
+        bar = snap["bar_beats"]
+        downbeat = math.ceil(self.start_beat / bar - 1e-9) * bar
+        return {
+            "job_id": self.job_id, "state": self.state, "active": self.active, "method": self.method,
+            "track_name": self.track_name,
+            "start_beat": self.start_beat, "end_beat": self.end_beat, "record_length_beats": self.length,
+            "tempo": self.tempo, "signature": list(snap["signature"]), "bar_beats": bar,
+            "beat_offset_s": round((downbeat - self.start_beat) * 60.0 / self.tempo, 6),
+            "estimated_seconds": round(self.estimated_s, 3), "count_in_bars": snap["count_in_bars"],
+            "progress": round(self.progress, 4), "current_beat": self.current_beat,
+            "rec_start_song_time": self.rec_start_beat,
+            "elapsed_s": round(now - self.created_at, 3),
+            "partial": self.partial, "tainted": self.tainted,
+            "warnings": [dict(w) for w in self.warnings], "notes": list(CAPTURE_NOTES),
+            "error": dict(self.error) if self.error else None,
+            "file": dict(self.file) if self.file else None,
+            "restore": {"restored": list(self.restore["restored"]), "skipped": [dict(s) for s in self.restore["skipped"]],
+                        "failures": [dict(f) for f in self.restore["failures"]],
+                        "rollback_complete": self.restore["rollback_complete"],
+                        "unverified": bool(self.restore.get("unverified"))},
+            "restore_plan": snap["restore_plan"], "set": dict(snap["set"]), "master": snap["master"],
+            "cpu": dict(self.cpu), "undo_note": CAPTURE_UNDO_NOTE,
+        }
+
+
 def create_instance(c_instance):
     """Create and return the AbletonMCP_JJ script instance"""
     return AbletonMCP(c_instance)
@@ -1482,6 +2176,7 @@ class AbletonMCP(ControlSurface):
         """Called when Ableton closes or the control surface is removed"""
         self.log_message(SCRIPT_NAME + " disconnecting...")
         self.running = False
+        self._capture_disconnect()
         self._shutdown_commands()
 
         # Stop the server
@@ -1662,10 +2357,12 @@ class AbletonMCP(ControlSurface):
         self._active_deferred = None
         self._background_deferred = []
         self._clients = set()
+        self._capture_job = None
 
     def update_display(self):
         """Live calls this on its main thread; socket workers only enqueue."""
         ControlSurface.update_display(self)
+        self._advance_capture_job()
         self._drain_commands()
 
     def _advance_operation(self, request, operation):
@@ -1833,6 +2530,9 @@ class AbletonMCP(ControlSurface):
 
     def _execute_command(self, command):
         command_type = command.get("type") if isinstance(command, dict) else None
+        refusal = self._capture_refusal(command_type)
+        if refusal is not None:
+            return refusal
         begin = end = None
         # batch_commands opens and closes its own undo step within one tick.
         if self._is_mutating_command(command_type) and command_type not in ("undo", "redo", "batch_commands"):
@@ -3266,6 +3966,269 @@ class AbletonMCP(ControlSurface):
 
     def _cmd_redo(self, params):
         return self._history_step(params, "redo")
+
+
+    # ── Resample capture (see _CaptureJob) ─────────────────────────────────
+
+    def _cmd_start_capture(self, params):
+        """Check every precondition, snapshot the set, create the temporary track; the job does the rest."""
+        if set(params) - CAPTURE_START_FIELDS:
+            raise ValueError("start_capture accepts only " + ", ".join(sorted(CAPTURE_START_FIELDS)))
+        job = getattr(self, "_capture_job", None)
+        if job is not None and job.active:
+            raise CommandFailure("capture_in_progress", "Capture %s is still %s" % (job.job_id, job.state))
+        for category in ("playback", "structure"):
+            self._check_safety("start_capture", category=category)
+        method = params.get("method", "slot")
+        if method not in CAPTURE_METHODS:
+            raise ValueError("method must be one of " + ", ".join(CAPTURE_METHODS))
+        to_arrangement = params.get("return_to_arrangement", False)
+        if type(to_arrangement) is not bool:
+            raise ValueError("return_to_arrangement must be a JSON boolean")
+        start = finite_number(params.get("start_beat"), "start_beat", 0, 1e6)
+        tail = finite_number(params.get("tail_beats", 0.0), "tail_beats", 0, CAPTURE_MAX_TAIL_BEATS)
+        song = self._song
+        if capture_read(song, "is_playing", False):
+            raise CommandFailure("transport_running", "Stop playback first: the capture starts the transport itself "
+                                 "(it never stops playback it did not start)")
+        history = self._history_state()
+        if history["recording"] is None:
+            raise CommandFailure("recording_state_unknown", "Live's recording state could not be read; refusing to capture",
+                                 {"unavailable": history.get("unavailable", {})})
+        if history["recording"]:
+            raise CommandFailure("recording_armed", "Arrangement Record, Session Record or a recording clip slot is on; "
+                                 "switch it off before capturing")
+        if capture_read(song, "is_counting_in", False):
+            raise CommandFailure("counting_in", "Live is counting in; wait for it to stop before capturing")
+        tracks = list(song.tracks)
+        if len(tracks) > CAPTURE_MAX_TRACKS:
+            raise CommandFailure("too_many_tracks", "Captures support at most %d tracks" % CAPTURE_MAX_TRACKS)
+        if capture_read(song, "back_to_arranger", False) and not to_arrangement:
+            detached = [{"track_index": i, "name": capture_text(t.name)} for i, t in enumerate(tracks)
+                        if capture_read(t, "back_to_arranger", False)]
+            raise CommandFailure("arrangement_detached", "Back to Arrangement is lit: some tracks play Session clips "
+                                 "instead of the Arrangement. Press it in Live, or pass return_to_arrangement=true "
+                                 "(that press cannot be undone)", {"detached_tracks": detached[:32]})
+        end = params.get("end_beat")
+        end = self._capture_arrangement_end() if end is None else finite_number(end, "end_beat", 0, 1e6)
+        end += tail
+        if end <= start:
+            raise CommandFailure("empty_range", "Nothing to capture: end beat %g is not after start beat %g" % (end, start))
+        tempo = finite_number(song.tempo, "tempo", 1, 1000)
+        seconds = (end - start) * 60.0 / tempo
+        if seconds > CAPTURE_MAX_SECONDS + 1e-9:
+            longest = start + CAPTURE_MAX_SECONDS * tempo / 60.0
+            raise CommandFailure("capture_too_long", "A capture records at most %g s (the analysis reads about 62 s "
+                                 "of 48 kHz stereo); beats %g-%g last %.1f s at %g BPM. Capture up to beat %g, or "
+                                 "split the range" % (CAPTURE_MAX_SECONDS, start, end, seconds, tempo, math.floor(longest * 1000) / 1000),
+                                 {"seconds": round(seconds, 3), "max_seconds": CAPTURE_MAX_SECONDS, "max_end_beat": longest})
+        leftovers = [{"track_index": i, "name": capture_text(t.name)} for i, t in enumerate(tracks)
+                     if capture_text(capture_read(t, "name", "")).startswith(CAPTURE_TRACK_PREFIX)]
+        if leftovers:
+            raise CommandFailure("leftover_capture_track", "A track named '%s...' is in the set (left by an earlier "
+                                 "capture?). Check it and delete it in Live; it is never deleted automatically"
+                                 % CAPTURE_TRACK_PREFIX, {"tracks": leftovers[:8]})
+        if not list(song.scenes):
+            raise CommandFailure("no_scene", "The set has no scene, so a new track has no clip slot to record into")
+        snapshot = self._capture_snapshot(tracks, tempo)
+        job = _CaptureJob(self, uuid.uuid4().hex, {"start_beat": start, "end_beat": end, "method": method,
+                                                   "return_to_arrangement": to_arrangement}, snapshot)
+        track = self._create_owned(lambda: self._song.tracks, lambda: self._song.create_audio_track(-1),
+                                   self._owned_track_cleanup)
+        try:
+            track.name = job.track_name
+        except Exception as error:
+            self._owned_track_cleanup(track)
+            raise CommandFailure("create_failed", "Could not name the capture track: " + str(error),
+                                 {"rollback_requested": True})
+        if capture_read(track, "is_grouped", False):
+            job.warn("capture_track_grouped", "The temporary track landed inside a group (cosmetic only)")
+        job.track = track
+        self._capture_job = job
+        return DeferredOperation(job.start_report, job.request_closed, max_ticks=CAPTURE_SETUP_TICKS)
+
+    def _capture_job_for(self, params):
+        if set(params) - {"job_id"}:
+            raise ValueError("Only job_id is accepted")
+        job = getattr(self, "_capture_job", None)
+        wanted = params.get("job_id")
+        if wanted is not None and (not isinstance(wanted, str) or job is None or wanted != job.job_id):
+            raise CommandFailure("unknown_job", "No capture with that job_id; only the most recent capture is kept")
+        return job
+
+    def _cmd_get_capture_status(self, params):
+        job = self._capture_job_for(params)
+        return {"state": "idle", "active": False} if job is None else job.status()
+
+    def _cmd_cancel_capture(self, params):
+        """Ask the job to stop and restore; answers once its teardown ended. Idempotent."""
+        job = self._capture_job_for(params)
+        if job is None:
+            return {"state": "idle", "active": False, "cancelled": False}
+        if not job.active:
+            return dict(job.status(), cancelled=False)
+        job.cancel_requested = True
+        def finished():
+            return _WAIT_FOR_TICK if job.active else dict(job.status(), cancelled=job.state == "cancelled")
+        return DeferredOperation(finished, max_ticks=CAPTURE_CANCEL_TICKS)
+
+    def _advance_capture_job(self):
+        """One tick of the active capture; runs before the command queue in update_display()."""
+        job = getattr(self, "_capture_job", None)
+        if job is None or not job.active:
+            return
+        try:
+            job.advance()
+        except Exception as error:
+            self._log_command_error("Capture job failed", error)
+            try:
+                job.teardown_now("capture_error", "Capture job failed: " + str(error))
+            except Exception as teardown_error:
+                self._log_command_error("Capture teardown failed", teardown_error)
+
+    def _capture_refusal(self, command_type):
+        """While a capture is active every write is refused except cancel_capture (a read command)."""
+        job = getattr(self, "_capture_job", None)
+        if job is None or not job.active or not self._is_mutating_command(command_type):
+            return None
+        return {"status": "error", "message": "A resample capture is running (job %s, %s); writes are refused until "
+                "it ends. Wait for it, or call cancel_capture." % (job.job_id, job.state),
+                "error": {"code": "capture_in_progress", "command": command_type,
+                          "details": {"job_id": job.job_id, "state": job.state}}}
+
+    def _capture_disconnect(self):
+        job = getattr(self, "_capture_job", None)
+        if job is not None and job.active:
+            try:
+                job.teardown_now("disconnected", "The Remote Script was disconnected during the capture")
+            except Exception as error:
+                self._log_command_error("Capture teardown on disconnect failed", error)
+
+    def _capture_arrangement_end(self):
+        """End of the last Arrangement clip (idea from PR #143), else the song length."""
+        end = 0.0
+        for track in list(self._song.tracks)[:CAPTURE_MAX_TRACKS]:
+            try:
+                clips = list(track.arrangement_clips)
+            except Exception:
+                continue  # group tracks have no arrangement clips of their own
+            for clip in clips:
+                value = capture_number(capture_read(clip, "end_time"), 6)
+                if value is not None:
+                    end = max(end, value)
+        if end <= 0.0:
+            end = capture_number(capture_read(self._song, "song_length"), 6) or 0.0
+        return end
+
+    def _capture_mixer_fingerprint(self):
+        song = self._song
+        rows = []
+        for track in list(song.tracks)[:CAPTURE_MAX_TRACKS] + list(song.return_tracks)[:64]:
+            mixer = capture_read(track, "mixer_device")
+            rows.append((track, capture_number(capture_read(capture_read(mixer, "volume"), "value"), 6),
+                         capture_read(track, "mute"), capture_read(track, "solo")))
+        master = capture_read(song, "master_track")
+        rows.append((master, capture_number(capture_read(capture_read(capture_read(master, "mixer_device"), "volume"), "value"), 6),
+                     None, None))
+        return rows
+
+    def _capture_mixer_changes(self, fingerprint):
+        """Names of tracks whose volume/mute/solo differ from the fingerprint (deleted tracks are skipped)."""
+        current = self._capture_mixer_fingerprint()
+        changed = []
+        for track, volume, mute, solo in fingerprint:
+            now = next((row for row in current if same_live_object(row[0], track)), None)
+            if now is not None and now[1:] != (volume, mute, solo):
+                changed.append(capture_text(capture_read(track, "name", "Main")) or "?")
+        return changed
+
+    def _capture_snapshot(self, tracks, tempo):
+        """State the teardown restores (live objects, private) plus the JSON report parts."""
+        song = self._song
+        numerator = capture_read(song, "signature_numerator", 4)
+        denominator = capture_read(song, "signature_denominator", 4)
+        if not isinstance(numerator, int) or not isinstance(denominator, int) or numerator < 1 or denominator < 1:
+            numerator, denominator = 4, 4
+        count_in = capture_read(song, "count_in_duration", 0)
+        try:
+            count_in_bars = CAPTURE_COUNT_IN_BARS.get(int(count_in), 0)
+        except (TypeError, ValueError):
+            count_in_bars = 0
+        view = capture_read(song, "view")
+        armed, implicit, monitored, muted, soloed = [], [], [], [], []
+        for index, track in enumerate(tracks):
+            name = capture_text(capture_read(track, "name", "")) or ""
+            if self._safe_arm(track):
+                armed.append((track, index, name))
+            if capture_read(track, "implicit_arm", False):
+                implicit.append(name)
+            if capture_read(track, "current_monitoring_state") == 0:
+                source = capture_text(capture_read(capture_read(track, "input_routing_type"), "display_name", ""))
+                if source and source != "No Input":
+                    monitored.append(name)
+            if capture_read(track, "mute", False):
+                muted.append(name)
+            if capture_read(track, "solo", False):
+                soloed.append(name)
+        soloed += [capture_text(capture_read(t, "name", "")) for t in list(song.return_tracks)[:64]
+                   if capture_read(t, "solo", False)]
+        master = capture_read(song, "master_track")
+        volume = None
+        try:
+            volume = self._parameter_report(master.mixer_device.volume, "dB")
+        except Exception:
+            pass
+        devices = []
+        for device in list(capture_read(master, "devices", []) or [])[:32]:
+            devices.append({"name": capture_text(capture_read(device, "name", "")),
+                            "class_name": capture_text(capture_read(device, "class_name", "")),
+                            "active": capture_read(device, "is_active")})
+        file_path = capture_text(capture_read(song, "file_path", "") or "", 4096)
+        warnings = []
+        def warn(code, message):
+            warnings.append({"code": code, "message": message})
+        db = (volume or {}).get("db")
+        if volume is None or volume.get("silence") or db is None or abs(db) > 0.05:
+            warn("master_not_unity", "The Main fader is at %s, not 0 dB; Resampling records after it"
+                 % ((volume or {}).get("display") or "an unknown level"))
+        active = [d["name"] for d in devices if d["active"] is not False]
+        if active:
+            warn("master_chain", "Devices on the Main track shape the capture: " + ", ".join(active[:8])
+                 + ". Switch them off to measure the mix before mastering")
+        if monitored:
+            warn("live_input_monitored", "Tracks monitoring a live input (In) feed the capture: " + ", ".join(monitored[:8]))
+        if implicit:
+            warn("implicit_armed", "Auto-armed tracks (" + ", ".join(implicit[:8]) + ") cannot record during the capture, "
+                 "but playing the keyboard would be heard in it")
+        if soloed:
+            warn("solo_active", "Solo is on (" + ", ".join(soloed[:8]) + "): only soloed tracks are captured")
+        if muted:
+            warn("muted_tracks", "Muted tracks are not in the capture: " + ", ".join(muted[:8]))
+        if not file_path:
+            warn("unsaved_set", "The set is not saved: Live records into its temporary folder")
+        selected = capture_read(view, "selected_track")
+        return {
+            "tempo": tempo, "signature": (numerator, denominator), "bar_beats": numerator * 4.0 / denominator,
+            "count_in_bars": count_in_bars,
+            "back_to_arranger": bool(capture_read(song, "back_to_arranger", False)),
+            "armed": armed,
+            "selected_track": selected, "selected_scene": capture_read(view, "selected_scene"),
+            "detail_clip": capture_read(view, "detail_clip"),
+            "fingerprint": self._capture_mixer_fingerprint(),
+            "warnings": warnings,
+            "set": {"file_path": file_path or None, "name": capture_text(capture_read(song, "name", "") or "") or None,
+                    "saved": bool(file_path)},
+            "master": {"volume_db": db, "volume_display": (volume or {}).get("display"), "devices": devices},
+            "restore_plan": {
+                "loop": capture_read(song, "loop"), "metronome": capture_read(song, "metronome"),
+                "start_time": capture_number(capture_read(song, "start_time"), 6),
+                "current_song_time": capture_number(capture_read(song, "current_song_time"), 6),
+                "back_to_arranger": bool(capture_read(song, "back_to_arranger", False)),
+                "armed_tracks": [{"track_index": i, "name": n} for _, i, n in armed],
+                "implicit_armed": implicit,
+                "selected_track": capture_text(capture_read(selected, "name", "")) if selected is not None else None,
+            },
+        }
 
 
     # ── Live Object Model probe (developer tooling; read-only) ─────────────

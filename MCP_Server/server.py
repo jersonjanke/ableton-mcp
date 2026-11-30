@@ -1229,6 +1229,7 @@ from .tools_browser import register as _register_browser_tools; _register_browse
 from .tools_prefs import register as _register_prefs_tools; _register_prefs_tools(mcp)  # noqa: E402,E702
 from .tools_plugins import register as _register_plugin_tools; _register_plugin_tools(mcp)  # noqa: E402,E702
 from .tools_organize import register as _register_organize_tools; _register_organize_tools(mcp)  # noqa: E402,E702
+from .tools_capture import register as _register_capture_tools; _register_capture_tools(mcp)  # noqa: E402,E702
 
 
 @mcp.tool()
