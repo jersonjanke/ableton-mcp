@@ -652,3 +652,4 @@ verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
     `%LOCALAPPDATA%/ableton-mcp-jj/backups/xmp-colecoes-20261130-132138`). Conferido na
     tela depois de reabrir.
   - Correção no código: worktree `organizar-xmp` (branch `fase-3c-xmp`).
+- 30/11/2026: `organize_plugins` passou a gravar os `.xmp` (merge `e3a5add`, 928 ✓). Falta o primeiro uso real dessa versão. Sobraram 5 `.xmp` de fantasmas [1], inofensivos.
