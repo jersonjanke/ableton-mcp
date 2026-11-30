@@ -122,6 +122,10 @@ INTEGRATION_COMMANDS = {
     "set_track_routing": ("_cmd_set_track_routing", True),
     "get_mixer_state": ("_cmd_get_mixer_state", False),
     "set_track_mixer": ("_cmd_set_track_mixer", True),
+
+    # Developer introspection: what this Live build exposes. Never mutates.
+    "lom_probe": ("_cmd_lom_probe", False),
+    "lom_check_apis": ("_cmd_lom_check_apis", False),
 }
 SCRIPT_CAPABILITIES += sorted(INTEGRATION_COMMANDS)
 
@@ -518,6 +522,336 @@ def step_sequencer_error(midi_clip_type):
     return ("Clip is %s (midi_clip_type=%s); notes written via the Live API "
             "are stored invisibly (not shown or played). Convert the clip to "
             "MIDI first." % (kind, midi_clip_type))
+
+
+# ── Live Object Model introspection (developer probe; strictly read-only) ────
+#
+# lom_probe / lom_check_apis answer "what does this Live build expose?" with
+# no side effects. Names are classified from class and instance dictionaries,
+# so no method is ever called and no property getter runs unless values were
+# requested explicitly. Paths are parsed from fixed roots, never evaluated.
+
+LOM_PATH_ROOTS = ("song", "application")
+LOM_MAX_PATH_LENGTH = 256
+LOM_MAX_PATH_SEGMENTS = 24
+LOM_PROBE_DEFAULT_ITEMS = 1000
+LOM_PROBE_MAX_ITEMS = 2000
+LOM_STRING_LIMIT = 256
+LOM_TEXT_LIMIT = 200
+LOM_MAX_TICKS = 120
+LOM_TICK_BUDGET = .005
+LOM_WORK_PER_TICK = 64
+LOM_SCAN_DEFAULT_NODES = 2048
+LOM_SCAN_MAX_NODES = 8192
+LOM_SCAN_MAX_TRACKS = 128
+LOM_SCAN_MAX_DEVICES = 64
+LOM_SCAN_MAX_CHAINS = 32
+LOM_SCAN_MAX_DEPTH = 4
+LOM_SCAN_MAX_SLOTS = 256
+LOM_MAX_EXTRA_CHECKS = 64
+LOM_DOC_DEFAULT_CHARS = 300
+LOM_DOC_MAX_CHARS = 1000
+LOM_DOC_BUDGET = 40000
+LOM_ROUTING_MAX_NAMES = 64
+_LOM_ROOT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LOM_SEGMENT = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)|\[([0-9]{1,6})\]")
+_LOM_PUBLIC_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+_LOM_LISTENER_NAME = re.compile(r"(?:add|remove)_\w+_listener\Z|\w+_has_listener\Z")
+_LOM_MISSING = object()
+
+# Owner -> class path under the Live module (Live.<Module>.<Class>[.<Nested>]).
+LOM_API_CLASSES = {
+    "Application": ("Application", "Application"),
+    "Application.View": ("Application", "Application", "View"),
+    "Browser": ("Browser", "Browser"),
+    "Song": ("Song", "Song"),
+    "Song.View": ("Song", "Song", "View"),
+    "Track": ("Track", "Track"),
+    "Track.View": ("Track", "Track", "View"),
+    "ClipSlot": ("ClipSlot", "ClipSlot"),
+    "Clip": ("Clip", "Clip"),
+    "PluginDevice": ("PluginDevice", "PluginDevice"),
+    "RackDevice": ("RackDevice", "RackDevice"),
+}
+
+# (owner, attribute, note). The first block is the plan's LOM checklist.
+LOM_API_CHECKS = (
+    ("Song", "move_device", "move a device to another position"),
+    ("Track", "delete_device", "delete a device by index"),
+    ("Track", "create_midi_clip", "create an Arrangement MIDI clip"),
+    ("Track", "take_lanes", "comping take lanes"),
+    ("PluginDevice", "presets", "plugin preset list"),
+    ("PluginDevice", "selected_preset_index", "plugin preset selection"),
+    ("Browser", "colors", "browser collections (colour tags)"),
+    ("Browser", "preview_item", "browser audition"),
+    ("Clip", "automation_envelope", "clip automation envelopes"),
+    ("Song", "capture_midi", "Capture MIDI"),
+    ("Song", "tap_tempo", "tap tempo"),
+    ("Song", "undo", "undo"),
+    ("Song", "redo", "redo"),
+    ("Track", "insert_device", "insert a device by name at an index"),
+    ("Song", "is_modified", "unsaved-changes flag"),
+    # Capture design (plan 1.1): record the Master on a Resampling track.
+    ("ClipSlot", "fire", "launch/record; docstring shows record_length / launch quantization"),
+    ("ClipSlot", "is_recording", "slot recording state"),
+    ("Clip", "is_recording", "clip recording state"),
+    ("Clip", "sample_length", "recorded sample length"),
+    ("Song", "start_time", "playback start position"),
+    ("Song", "back_to_arranger", "Back to Arrangement state"),
+    ("Song", "record_mode", "Arrangement record"),
+    ("Song", "count_in_duration", "metronome count-in"),
+    ("Track", "available_input_routing_types", "input routes; names listed under input_routing"),
+    # Further APIs the plan depends on.
+    ("Song", "can_undo", "undo availability"),
+    ("Song", "can_redo", "redo availability"),
+    ("Song", "re_enable_automation", "re-enable overridden automation"),
+    ("Song", "create_return_track", "create a return track"),
+    ("Song", "delete_return_track", "delete a return track"),
+    ("Song", "trigger_session_record", "session record"),
+    ("Song", "capture_and_insert_scene", "capture playing clips into a scene"),
+    ("Song", "set_or_delete_cue", "toggle a locator at the playhead"),
+    ("Song.View", "select_device", "select a device"),
+    ("Track", "create_audio_clip", "create an Arrangement audio clip"),
+    ("Track", "duplicate_clip_to_arrangement", "copy a clip into the Arrangement"),
+    ("Track", "delete_clip", "delete an Arrangement clip"),
+    ("Track.View", "device_insert_mode", "where browser loads insert devices"),
+    ("ClipSlot", "create_audio_clip", "create a Session audio clip"),
+    ("Clip", "file_path", "audio clip sample path"),
+    ("Clip", "clear_envelope", "clear one clip envelope"),
+    ("Clip", "apply_note_modifications", "ID-preserving note edits"),
+    ("RackDevice", "insert_chain", "insert a rack chain"),
+    ("RackDevice", "copy_pad", "copy a drum pad"),
+    ("RackDevice", "store_variation", "rack macro variations"),
+    ("Browser", "stop_preview", "stop browser audition"),
+    ("Browser", "hotswap_target", "hot-swap target"),
+    ("Application", "open_dialog_count", "modal dialogs block the Remote Script"),
+    ("Application", "press_current_dialog_button", "dismiss a modal dialog"),
+    ("Application.View", "show_view", "switch the visible view"),
+)
+
+
+def lom_text(value, limit=LOM_TEXT_LIMIT):
+    """str() that cannot fail and stays bounded."""
+    try:
+        text = str(value)
+    except Exception:
+        text = "<unprintable %s>" % type(value).__name__
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def lom_error_text(error):
+    return lom_text("%s: %s" % (type(error).__name__, lom_text(error)))
+
+
+def lom_class_label(klass):
+    module = getattr(klass, "__module__", None)
+    name = getattr(klass, "__qualname__", None) or getattr(klass, "__name__", "?")
+    label = name if module in (None, "builtins") else "%s.%s" % (module, name)
+    return lom_text(label, 128)
+
+
+def lom_describe_type(value):
+    klass = type(value)
+    mro = getattr(klass, "__mro__", (klass,))
+    return {"class": lom_class_label(klass), "mro": [lom_class_label(k) for k in mro[:16]]}
+
+
+def parse_lom_path(path):
+    """Split 'song.tracks[0].devices[1]' into ('song', [segments]).
+
+    Only a fixed root, public attribute names and nonnegative integer indices
+    are accepted. Nothing is evaluated.
+    """
+    if not isinstance(path, str) or not 1 <= len(path) <= LOM_MAX_PATH_LENGTH:
+        raise ValueError("path must be a string of 1..%d characters" % LOM_MAX_PATH_LENGTH)
+    root = _LOM_ROOT.match(path)
+    if root is None or root.group(0) not in LOM_PATH_ROOTS:
+        raise ValueError("path must start with one of: " + ", ".join(LOM_PATH_ROOTS))
+    segments = []
+    position = root.end()
+    while position < len(path):
+        match = _LOM_SEGMENT.match(path, position)
+        if match is None:
+            raise ValueError("Unsupported path syntax at offset %d; only .attribute and [index] are accepted" % position)
+        name, index = match.group(1), match.group(2)
+        if name is not None:
+            if name.startswith("_"):
+                raise ValueError("Private or special names are refused: " + name)
+            segments.append(("attribute", name))
+        else:
+            segments.append(("index", int(index)))
+        if len(segments) > LOM_MAX_PATH_SEGMENTS:
+            raise ValueError("path has more than %d segments" % LOM_MAX_PATH_SEGMENTS)
+        position = match.end()
+    return root.group(0), segments
+
+
+def format_lom_path(root, segments):
+    text = root
+    for kind, value in segments:
+        text += "." + value if kind == "attribute" else "[%d]" % value
+    return text
+
+
+def _lom_is_data_descriptor(raw):
+    klass = type(raw)
+    return hasattr(klass, "__set__") or hasattr(klass, "__delete__")
+
+
+def _lom_class_namespace_lookup(klass, name):
+    try:
+        mro = klass.__mro__
+    except Exception:
+        return _LOM_MISSING
+    for base in mro:
+        namespace = getattr(base, "__dict__", None)
+        try:
+            if namespace is not None and name in namespace:
+                return namespace[name]
+        except Exception:
+            continue
+    return _LOM_MISSING
+
+
+def lom_static_lookup(obj, name):
+    """Locate name as getattr would, without running getters or __getattr__.
+
+    Returns (where, raw) with where in ("class", "instance", None). Data
+    descriptors (properties) on the class win over the instance dictionary,
+    as in normal attribute lookup.
+    """
+    class_raw = _lom_class_namespace_lookup(type(obj), name)
+    if class_raw is not _LOM_MISSING and _lom_is_data_descriptor(class_raw):
+        return "class", class_raw
+    try:
+        instance_dict = object.__getattribute__(obj, "__dict__")
+    except Exception:
+        instance_dict = None
+    if isinstance(instance_dict, dict) and name in instance_dict:
+        return "instance", instance_dict[name]
+    if class_raw is not _LOM_MISSING:
+        return "class", class_raw
+    return None, None
+
+
+def lom_raw_kind(raw, from_class):
+    """property | callable | type | value; callable() never invokes anything."""
+    if from_class and _lom_is_data_descriptor(raw):
+        return "property"
+    if isinstance(raw, type):
+        return "type"
+    if isinstance(raw, (staticmethod, classmethod)) or callable(raw):
+        return "callable"
+    return "value"
+
+
+def lom_member_raw(obj, name):
+    """(kind, raw descriptor) for name on an instance; nothing is invoked."""
+    where, raw = lom_static_lookup(obj, name)
+    return ("unresolved", None) if where is None else (lom_raw_kind(raw, where == "class"), raw)
+
+
+def lom_member_kind(obj, name):
+    return lom_member_raw(obj, name)[0]
+
+
+def lom_class_member_raw(klass, name):
+    raw = _lom_class_namespace_lookup(klass, name)
+    return ("unresolved", None) if raw is _LOM_MISSING else (lom_raw_kind(raw, True), raw)
+
+
+def lom_class_member_kind(klass, name):
+    return lom_class_member_raw(klass, name)[0]
+
+
+def lom_doc(raw, limit):
+    """Whitespace-collapsed, truncated __doc__ of a class member.
+
+    Reading __doc__ of a function or property object never calls it; Live's
+    Boost.Python functions put their Python signature at the start.
+    """
+    if limit <= 0:
+        return None
+    try:
+        doc = raw.__doc__
+    except Exception:
+        return None
+    if not isinstance(doc, str):
+        return None
+    text = " ".join(doc.split())
+    if not text:
+        return None
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def lom_is_sequence(value):
+    if isinstance(value, (str, bytes, bytearray, dict, type)):
+        return False
+    if isinstance(value, (list, tuple)):
+        return True
+    klass = type(value)
+    return hasattr(klass, "__len__") and hasattr(klass, "__getitem__")
+
+
+def lom_record_value(report, name, value):
+    """File one property value: primitives as values, sequences as lengths,
+    anything else by class name. Never iterates or calls the value."""
+    if value is None or isinstance(value, bool):
+        report["values"][name] = value
+    elif isinstance(value, int):
+        report["values"][name] = int(value)
+        if type(value) is not int:  # Live enums subclass int
+            report["enums"][name] = {"type": lom_class_label(type(value)), "label": lom_text(value, 64)}
+    elif isinstance(value, float):
+        number = float(value)
+        if math.isnan(number) or math.isinf(number):
+            report["values"][name] = None
+            report["non_finite"][name] = repr(number)
+        else:
+            report["values"][name] = number
+    elif isinstance(value, str):
+        report["values"][name] = value[:LOM_STRING_LIMIT]
+        if len(value) > LOM_STRING_LIMIT:
+            report["truncated_strings"].append(name)
+    elif lom_is_sequence(value):
+        report["lengths"][name] = len(value)
+    else:
+        report["objects"][name] = lom_class_label(type(value))
+
+
+def lom_live_module():
+    try:
+        import Live
+    except Exception:
+        return None
+    return Live
+
+
+def lom_live_class(live, dotted):
+    """Live.<Module>.<Class>[.<Nested>] or None, without touching instances."""
+    if live is None:
+        return None
+    module = getattr(live, dotted[0], None)
+    current = getattr(module, dotted[1], None) if module is not None else None
+    for name in dotted[2:]:
+        if not isinstance(current, type):
+            return None
+        current = _lom_class_namespace_lookup(current, name)
+    return current if isinstance(current, type) else None
+
+
+def lom_matches_owner(owner, node_kind, obj, live_class):
+    if owner in ("ClipSlot", "Clip"):
+        return node_kind == owner
+    if node_kind != "Device":
+        return False
+    if live_class is not None:
+        try:
+            if isinstance(obj, live_class):
+                return True
+        except Exception:
+            pass
+    return type(obj).__name__ == owner
 
 
 def create_instance(c_instance):
@@ -1978,6 +2312,432 @@ class AbletonMCP(ControlSurface):
         if not changes:
             raise ValueError("No mixer changes requested")
         return self._transaction(changes, lambda: self._mixer_record(track, kind, index))
+
+
+    # ── Live Object Model probe (developer tooling; read-only) ─────────────
+
+    def _lom_live_version(self):
+        """Live's version via the read-only Application version getters."""
+        version, errors = {}, {}
+        try:
+            app = self.application()
+        except Exception as error:
+            app = None
+            errors["application"] = lom_error_text(error)
+        for key in ("major", "minor", "bugfix"):
+            version[key] = None
+            if app is None:
+                continue
+            try:
+                value = getattr(app, "get_%s_version" % key)()
+                if isinstance(value, int) and not isinstance(value, bool):
+                    version[key] = int(value)
+                else:
+                    errors[key] = "unexpected " + type(value).__name__
+            except Exception as error:
+                errors[key] = lom_error_text(error)
+        parts = (version["major"], version["minor"], version["bugfix"])
+        version["text"] = "%d.%d.%d" % parts if None not in parts else None
+        if errors:
+            version["errors"] = errors
+        return version
+
+    def _lom_resolve(self, root, segments):
+        """Walk a parsed path: properties are read, methods are never called."""
+        current = self._song if root == "song" else self.application()
+        walked = root
+        if current is None:
+            raise ValueError(root + " is unavailable")
+        for kind, value in segments:
+            if kind == "attribute":
+                member = lom_member_kind(current, value)
+                if member == "unresolved":
+                    raise ValueError("%s has no public attribute %r" % (walked, value))
+                if member == "callable":
+                    raise ValueError("%s.%s is a method; lom_probe never calls methods" % (walked, value))
+                if member == "type":
+                    raise ValueError("%s.%s is a class, not an object; probe an instance" % (walked, value))
+                try:
+                    current = getattr(current, value)
+                except Exception as error:
+                    raise ValueError("Reading %s.%s failed: %s" % (walked, value, lom_error_text(error)))
+                walked += "." + value
+            else:
+                if not lom_is_sequence(current):
+                    raise ValueError("%s is not a sequence; [index] does not apply" % walked)
+                try:
+                    count = len(current)
+                except Exception as error:
+                    raise ValueError("Reading the length of %s failed: %s" % (walked, lom_error_text(error)))
+                if value >= count:
+                    raise IndexError("%s has %d items; index %d is out of range" % (walked, count, value))
+                try:
+                    current = current[value]
+                except Exception as error:
+                    raise ValueError("Reading %s[%d] failed: %s" % (walked, value, lom_error_text(error)))
+                walked += "[%d]" % value
+            if current is None:
+                raise ValueError(walked + " is None; nothing to probe")
+        return current
+
+    def _cmd_lom_probe(self, params):
+        unknown = set(params) - {"path", "include_values", "max_items", "max_ms", "doc_chars"}
+        if unknown:
+            raise ValueError("Unknown lom_probe fields: " + ", ".join(sorted(str(k) for k in unknown)))
+        include_values = params.get("include_values", False)
+        if type(include_values) is not bool:
+            raise ValueError("include_values must be a JSON boolean")
+        max_items = strict_index(params.get("max_items", LOM_PROBE_DEFAULT_ITEMS), "max_items")
+        if not 1 <= max_items <= LOM_PROBE_MAX_ITEMS:
+            raise ValueError("max_items must be 1..%d" % LOM_PROBE_MAX_ITEMS)
+        max_ms = finite_number(params.get("max_ms", 2000), "max_ms", 10, 5000)
+        doc_chars = self._lom_doc_chars(params)
+        root, segments = parse_lom_path(params.get("path", "song"))
+        path = format_lom_path(root, segments)
+        target = self._lom_resolve(root, segments)
+        if isinstance(target, (bool, int, float, str)):
+            raise ValueError("%s is a plain %s value; probe its owner with include_values=true"
+                             % (path, type(target).__name__))
+        try:
+            names = sorted(n for n in dir(target) if isinstance(n, str) and not n.startswith("_"))
+        except Exception as error:
+            raise ValueError("dir() failed for %s: %s" % (path, lom_error_text(error)))
+        listed = names[:max_items]
+        report = {"path": path, "live_version": self._lom_live_version(),
+                  "object": lom_describe_type(target), "total_public_names": len(names),
+                  "names_listed": len(listed), "names_truncated": len(names) > len(listed),
+                  "callable": [], "non_callable": [], "nested_types": [], "unresolved": [],
+                  "include_values": include_values}
+        if lom_is_sequence(target):
+            try:
+                report["sequence_length"] = len(target)
+            except Exception as error:
+                report["sequence_length"] = None
+                report["sequence_error"] = lom_error_text(error)
+        readable, documented, listeners = [], [], []
+        buckets = {"callable": "callable", "type": "nested_types", "unresolved": "unresolved"}
+        for name in listed:
+            where, raw = lom_static_lookup(target, name)
+            kind = "unresolved" if where is None else lom_raw_kind(raw, where == "class")
+            bucket = buckets.get(kind, "non_callable")
+            report[bucket].append(name)
+            if bucket == "non_callable":
+                readable.append(("value", name, where, raw))
+            elif bucket == "callable":
+                # Listener boilerplate last, so the doc budget favours real methods.
+                (listeners if _LOM_LISTENER_NAME.match(name) else documented).append(("doc", name, where, raw))
+        if not include_values:
+            return report
+        return self._lom_read_values(target, report, readable + documented + listeners, max_ms, doc_chars)
+
+    def _lom_doc_chars(self, params):
+        doc_chars = strict_index(params.get("doc_chars", LOM_DOC_DEFAULT_CHARS), "doc_chars")
+        if doc_chars > LOM_DOC_MAX_CHARS:
+            raise ValueError("doc_chars must be 0..%d" % LOM_DOC_MAX_CHARS)
+        return doc_chars
+
+    def _lom_read_values(self, target, report, items, max_ms, doc_chars):
+        """Read non-callable properties, then callables' docstrings, across
+        ticks. One failing getter never aborts the rest; nothing is called."""
+        report.update({"values": {}, "enums": {}, "non_finite": {}, "lengths": {}, "objects": {},
+                       "errors": {}, "truncated_strings": [], "values_read": 0,
+                       "docs": {}, "docs_read": 0, "docs_skipped": 0,
+                       "values_complete": False, "values_reason": None})
+        pending = iter(items)
+        state = {"ticks": 0, "doc_chars": 0}
+        deadline = _command_clock() + max_ms / 1000.0
+
+        def finish(reason=None):
+            report["values_complete"] = reason is None
+            report["values_reason"] = reason
+            return report
+
+        def step():
+            state["ticks"] += 1
+            if state["ticks"] >= LOM_MAX_TICKS:
+                return finish("tick_limit")
+            tick_deadline = _command_clock() + LOM_TICK_BUDGET
+            for done in range(LOM_WORK_PER_TICK):
+                if _command_clock() >= deadline:
+                    return finish("time_limit")
+                if done and _command_clock() >= tick_deadline:
+                    return _WAIT_FOR_TICK  # at least one read per tick
+                try:
+                    item, name, where, raw = next(pending)
+                except StopIteration:
+                    return finish()
+                if item == "doc":
+                    if state["doc_chars"] >= LOM_DOC_BUDGET:
+                        report["docs_skipped"] += 1
+                        continue
+                    doc = lom_doc(raw, doc_chars)
+                    if doc:
+                        report["docs"][name] = doc
+                        state["doc_chars"] += len(doc)
+                    report["docs_read"] += 1
+                    continue
+                try:
+                    lom_record_value(report, name, raw if where == "instance" else getattr(target, name))
+                except Exception as error:
+                    report["errors"][name] = lom_error_text(error)
+                report["values_read"] += 1
+            return _WAIT_FOR_TICK
+        return DeferredOperation(step, max_ticks=LOM_MAX_TICKS)
+
+    def _lom_extra_checks(self, raw):
+        if not isinstance(raw, list) or len(raw) > LOM_MAX_EXTRA_CHECKS:
+            raise ValueError("extra_checks must be a list of at most %d 'Owner.attribute' strings" % LOM_MAX_EXTRA_CHECKS)
+        known = set((owner, attribute) for owner, attribute, note in LOM_API_CHECKS)
+        extra = []
+        for item in raw:
+            if not isinstance(item, str) or "." not in item or len(item) > 128:
+                raise ValueError("Each extra check must be an 'Owner.attribute' string")
+            owner, attribute = item.rsplit(".", 1)
+            if owner not in LOM_API_CLASSES:
+                raise ValueError("Unknown owner %r; use one of: %s" % (owner, ", ".join(sorted(LOM_API_CLASSES))))
+            if not _LOM_PUBLIC_NAME.match(attribute):
+                raise ValueError("Attribute names must be public identifiers: " + attribute)
+            if (owner, attribute) not in known:
+                known.add((owner, attribute))
+                extra.append((owner, attribute, "extra check"))
+        return extra
+
+    def _lom_locate_fixed_owners(self, found, errors):
+        """Song/Application objects that need no scan (plain property reads)."""
+        def locate(owner, path, read):
+            try:
+                obj = read()
+            except Exception as error:
+                errors[owner] = lom_error_text(error)
+                return None
+            if obj is not None:
+                found[owner] = (path, obj)
+            return obj
+        app = locate("Application", "application", self.application)
+        if app is not None:
+            locate("Application.View", "application.view", lambda: app.view)
+            locate("Browser", "application.browser", lambda: app.browser)
+        song = locate("Song", "song", lambda: self._song)
+        if song is None:
+            return
+        locate("Song.View", "song.view", lambda: song.view)
+
+        def first_track():
+            tracks = song.tracks
+            return tracks[0] if len(tracks) else None
+        track = locate("Track", "song.tracks[0]", first_track)
+        if track is None:
+            track = locate("Track", "song.master_track", lambda: song.master_track)
+        if track is not None:
+            locate("Track.View", found["Track"][0] + ".view", lambda: track.view)
+
+    def _lom_scan_device_list(self, owner, base, depth, errors):
+        try:
+            devices = owner.devices[:LOM_SCAN_MAX_DEVICES]
+        except Exception as error:
+            errors.append(base + ".devices: " + lom_error_text(error))
+            return
+        for index, device in enumerate(devices):
+            path = "%s.devices[%d]" % (base, index)
+            yield "Device", path, device
+            if depth >= LOM_SCAN_MAX_DEPTH:
+                continue
+            try:
+                chains = device.chains[:LOM_SCAN_MAX_CHAINS] if getattr(device, "can_have_chains", False) else ()
+            except Exception as error:
+                errors.append(path + ".chains: " + lom_error_text(error))
+                continue
+            for chain_index, chain in enumerate(chains):
+                for node in self._lom_scan_device_list(chain, "%s.chains[%d]" % (path, chain_index), depth + 1, errors):
+                    yield node
+
+    def _lom_scan_tracks(self, errors, include_returns):
+        song = self._song
+        groups = [("song.tracks", "tracks")]
+        if include_returns:
+            groups += [("song.return_tracks", "return_tracks"), ("song.master_track", "master_track")]
+        for prefix, attribute in groups:
+            try:
+                value = getattr(song, attribute)
+                tracks = [(prefix, value)] if attribute == "master_track" else [
+                    ("%s[%d]" % (prefix, i), track) for i, track in enumerate(value[:LOM_SCAN_MAX_TRACKS])]
+            except Exception as error:
+                errors.append(prefix + ": " + lom_error_text(error))
+                continue
+            for base, track in tracks:
+                yield base, track
+
+    def _lom_scan_devices(self, errors):
+        for base, track in self._lom_scan_tracks(errors, True):
+            for node in self._lom_scan_device_list(track, base, 0, errors):
+                yield node
+
+    def _lom_scan_clips(self, errors):
+        for base, track in self._lom_scan_tracks(errors, False):
+            try:
+                slots = track.clip_slots[:LOM_SCAN_MAX_SLOTS]
+            except Exception as error:
+                errors.append(base + ".clip_slots: " + lom_error_text(error))
+                slots = ()
+            for index, slot in enumerate(slots):
+                path = "%s.clip_slots[%d]" % (base, index)
+                yield "ClipSlot", path, slot
+                try:
+                    clip = slot.clip if slot.has_clip else None
+                except Exception as error:
+                    errors.append(path + ".clip: " + lom_error_text(error))
+                    clip = None
+                if clip is not None:
+                    yield "Clip", path + ".clip", clip
+            try:
+                arrangement = track.arrangement_clips[:1]
+            except Exception:
+                arrangement = ()  # Hosts without Arrangement clip access.
+            for index, clip in enumerate(arrangement):
+                yield "Clip", "%s.arrangement_clips[%d]" % (base, index), clip
+
+    def _cmd_lom_check_apis(self, params):
+        unknown = set(params) - {"extra_checks", "max_nodes", "max_ms", "doc_chars"}
+        if unknown:
+            raise ValueError("Unknown lom_check_apis fields: " + ", ".join(sorted(str(k) for k in unknown)))
+        max_nodes = strict_index(params.get("max_nodes", LOM_SCAN_DEFAULT_NODES), "max_nodes")
+        if not 1 <= max_nodes <= LOM_SCAN_MAX_NODES:
+            raise ValueError("max_nodes must be 1..%d" % LOM_SCAN_MAX_NODES)
+        max_ms = finite_number(params.get("max_ms", 2000), "max_ms", 10, 5000)
+        doc_chars = self._lom_doc_chars(params)
+        checks = list(LOM_API_CHECKS) + self._lom_extra_checks(params.get("extra_checks", []))
+        live = lom_live_module()
+        classes = dict((owner, lom_live_class(live, dotted)) for owner, dotted in LOM_API_CLASSES.items())
+        version = self._lom_live_version()
+        found, owner_errors, scan_errors = {}, {}, []
+        self._lom_locate_fixed_owners(found, owner_errors)
+        input_routing = self._lom_input_routing_names()
+        passes = [[self._lom_scan_devices(scan_errors), ("PluginDevice", "RackDevice")],
+                  [self._lom_scan_clips(scan_errors), ("ClipSlot", "Clip")]]
+        state = {"visited": 0, "ticks": 0}
+        deadline = _command_clock() + max_ms / 1000.0
+
+        def finish(reason=None):
+            scan = {"visited": state["visited"], "truncated": reason is not None, "reason": reason,
+                    "errors": scan_errors[:20], "error_count": len(scan_errors)}
+            report = self._lom_check_report(checks, found, owner_errors, classes, live, version, scan, doc_chars)
+            report["input_routing"] = input_routing
+            return report
+
+        def step():
+            state["ticks"] += 1
+            if state["ticks"] >= LOM_MAX_TICKS:
+                return finish("tick_limit")
+            tick_deadline = _command_clock() + LOM_TICK_BUDGET
+            for done in range(LOM_WORK_PER_TICK):
+                while passes and all(owner in found for owner in passes[0][1]):
+                    passes.pop(0)
+                if not passes:
+                    return finish()
+                if _command_clock() >= deadline:
+                    return finish("time_limit")
+                if done and _command_clock() >= tick_deadline:
+                    return _WAIT_FOR_TICK  # at least one node per tick
+                if state["visited"] >= max_nodes:
+                    return finish("node_limit")
+                try:
+                    node_kind, path, obj = next(passes[0][0])
+                except StopIteration:
+                    passes.pop(0)
+                    continue
+                except Exception as error:
+                    # A host error ends this pass, never the whole report.
+                    scan_errors.append(lom_error_text(error))
+                    passes.pop(0)
+                    continue
+                state["visited"] += 1
+                for owner in passes[0][1]:
+                    if owner not in found and lom_matches_owner(owner, node_kind, obj, classes[owner]):
+                        found[owner] = (path, obj)
+            return _WAIT_FOR_TICK
+        return DeferredOperation(step, max_ticks=LOM_MAX_TICKS)
+
+    def _lom_input_routing_names(self):
+        """Input routing names of the first non-group audio track (bounded
+        property reads), to tell whether a Resampling input exists."""
+        result = {"track_path": None, "count": None, "names": [], "names_truncated": False,
+                  "has_resampling": None}
+        try:
+            tracks = self._song.tracks[:LOM_SCAN_MAX_TRACKS]
+        except Exception as error:
+            result["error"] = lom_error_text(error)
+            return result
+        for index, track in enumerate(tracks):
+            path = "song.tracks[%d]" % index
+            try:
+                if not getattr(track, "has_audio_input", False) or getattr(track, "is_foldable", False):
+                    continue
+                if lom_member_kind(track, "available_input_routing_types") != "property":
+                    result.update(track_path=path, reason="unsupported")
+                    return result
+                routes = track.available_input_routing_types
+                result.update(track_path=path, count=len(routes))
+                routes = routes[:LOM_ROUTING_MAX_NAMES]
+            except Exception as error:
+                result.update(track_path=path, error=lom_error_text(error))
+                return result
+            names, errors = [], []
+            for route in routes:
+                try:
+                    names.append(lom_text(route.display_name, 128))
+                except Exception as error:
+                    errors.append(lom_error_text(error))
+            matched = any("resampling" in name.lower() for name in names)
+            complete = not errors and result["count"] == len(names)
+            result.update(names=names, names_truncated=result["count"] > len(routes),
+                          has_resampling=True if matched else False if complete else None)
+            if errors:
+                result["name_errors"] = errors[:5]
+            return result
+        result["reason"] = "no_audio_track"
+        return result
+
+    def _lom_check_report(self, checks, found, owner_errors, classes, live, version, scan, doc_chars):
+        """hasattr-style answers from static lookups: no checked attribute is
+        read or called; docstrings come from the descriptor objects."""
+        results = []
+        summary = {"exists": [], "missing": [], "unknown": []}
+        for owner, attribute, note in checks:
+            located = found.get(owner)
+            klass = classes.get(owner)
+            instance_kind, instance_raw = lom_member_raw(located[1], attribute) if located else (None, None)
+            class_kind, class_raw = lom_class_member_raw(klass, attribute) if klass is not None else (None, None)
+            on_instance = None if instance_kind is None else instance_kind != "unresolved"
+            on_class = None if class_kind is None else class_kind != "unresolved"
+            if on_instance or on_class:
+                exists = True
+            elif on_instance is False or on_class is False:
+                exists = False
+            else:
+                exists = None
+            api = owner + "." + attribute
+            kind = instance_kind if on_instance else class_kind if on_class else None
+            entry = {"api": api, "exists": exists, "kind": kind,
+                     "on_instance": on_instance, "on_class": on_class,
+                     "object_path": located[0] if located else None, "note": note}
+            if kind in ("callable", "property"):
+                doc = lom_doc(instance_raw if on_instance else class_raw, doc_chars)
+                if doc:
+                    entry["doc"] = doc
+            if exists is None:
+                entry["reason"] = "no_object"
+            results.append(entry)
+            summary["exists" if exists else "missing" if exists is False else "unknown"].append(api)
+        objects = {}
+        for owner in sorted(LOM_API_CLASSES):
+            if owner in found:
+                path, obj = found[owner]
+                objects[owner] = {"path": path, "class": lom_class_label(type(obj))}
+            else:
+                objects[owner] = {"path": None, "reason": owner_errors.get(owner, "no_object")}
+        return {"live_version": version, "live_module": live is not None,
+                "live_classes": dict((owner, klass is not None) for owner, klass in sorted(classes.items())),
+                "objects": objects, "scan": scan, "checks": results, "summary": summary}
 
 
     def _transaction(self, changes, report=None, restore_changes=None):
