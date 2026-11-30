@@ -66,9 +66,19 @@ class Slot:
 
 class Track:
     def __init__(self, log, name):
-        self.name = name
+        self._log = log
+        self._name = name
         self.clip_slots = [Slot(log) for _ in range(8)]
         self.playing_slot_index = -1
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, value):
+        self._log.append(("track_name", value))
+        self._name = value
 
 
 class Song:
@@ -77,8 +87,9 @@ class Song:
     def __init__(self):
         self.log = []
         self.tracks = [Track(self.log, "Keys"), Track(self.log, "Bass")]
-        self.scenes = []
+        self.scenes = [object()]
         self._tempo = 120.0
+        self.metronome = False
         self.can_undo = True
         self.can_redo = False
         self.record_mode = False
@@ -136,12 +147,59 @@ def batch(*commands, **params):
     return {"type": "batch_commands", "params": params}
 
 
+TICK_END = ("tick_end",)
+
+
+def tick(inst):
+    """One Live display tick: the callback, then the tick boundary."""
+    inst.update_display()
+    inst._song.log.append(TICK_END)
+
+
+def undo_steps(log):
+    """Undo steps as Live 12.2.2 was seen to form them.
+
+    end_undo_step (back at depth 0) closes the open step, and so does the end
+    of a display tick, even inside an unfinished begin/end pair.
+    """
+    steps, current, depth = [], [], 0
+    for event in list(log) + [TICK_END]:
+        if event == "begin":
+            depth += 1
+        elif event in ("end", TICK_END):
+            depth = 0 if event == TICK_END else depth - 1
+            if depth == 0 and current:
+                steps.append(current)
+                current = []
+        else:
+            current.append(event)
+    return steps
+
+
+def tick_of(log, marker):
+    """Display tick (0-based) in which each marker ("begin"/"end") was logged."""
+    ticks, number = [], 0
+    for event in log:
+        if event == TICK_END:
+            number += 1
+        elif event == marker:
+            ticks.append(number)
+    return ticks
+
+
 def writes(song):
-    return [event for event in song.log if event not in ("begin", "end")]
+    return [event for event in song.log if event not in ("begin", "end", TICK_END)]
 
 
 def details(response):
     return response["error"]["details"]
+
+
+def test_fake_undo_model_splits_a_step_left_open_across_ticks():
+    """The behaviour seen in Live: the old batch kept begin/end open over a tick and made two steps."""
+    log = ["begin", ("create_midi_track", -1), TICK_END, ("notes", 500), ("name", "Riff"), "end"]
+    assert undo_steps(log) == [[("create_midi_track", -1)], [("notes", 500), ("name", "Riff")]]
+    assert undo_steps(["begin", "a", "b", "end", TICK_END]) == [["a", "b"]]
 
 
 # ---------------------------------------------------------------- valid batches
@@ -156,7 +214,9 @@ def test_d7_batch_runs_in_one_undo_step_with_compact_results(inst):
     report = response["result"]
     assert inst._song.log == ["begin", ("create_clip", 16.0), ("notes", 500), ("name", "Riff"), "end"]
     assert report["ok"] and report["applied"] == [0, 1, 2] and report["failed"] == [] == report["not_run"]
-    assert report["undo_reverts_batch"] is True and report["undo"].startswith("One undo reverts")
+    assert report["single_tick"] is True and report["undo_grouped"] is True
+    assert report["expected_undo_steps"] == 1 and "not verified" in report["undo"]
+    assert "undo_reverts_batch" not in report
     assert [r["status"] for r in report["results"]] == ["ok"] * 3
     assert report["results"][1]["result"]["note_count"] == 500
     # The 500 notes are never echoed back.
@@ -194,23 +254,44 @@ def test_batch_runs_on_one_main_thread_tick_through_the_handoff(inst):
     assert inst._song.log.count("begin") == inst._song.log.count("end") == 1
 
 
-def test_verified_entries_settle_in_order_and_hold_one_undo_step(inst):
+def test_create_track_notes_and_name_run_in_one_tick_and_one_undo_step(inst):
+    """The batch that made two undo steps in Live 12.2.2: compound create_track, 500 notes, clip name."""
+    worker, replies = start_request(inst, batch(
+        ("edit_structure", {"action": "create_track", "kind": "midi", "name": "Lote", "clip_length": 16}),
+        ("add_notes_to_clip", {"track_index": 2, "clip_index": 0, "notes": notes(500)}),
+        ("set_clip_name", {"track_index": 2, "clip_index": 0, "name": "Riff"}),
+    ))
+    tick(inst)
+    # Every change, and both ends of the undo pair, happened in the first tick;
+    # the later entries saw the new track and its clip at once.
+    assert inst._song.log == ["begin", ("create_midi_track", -1), ("track_name", "Lote"), ("create_clip", 16.0),
+                              ("notes", 500), ("name", "Riff"), "end", TICK_END]
+    assert not replies  # create_track's report is still waiting for its tick
+    tick(inst)
+    report = finish_request(worker, replies)["result"]
+    assert tick_of(inst._song.log, "begin") == tick_of(inst._song.log, "end") == [0]
+    assert len(undo_steps(inst._song.log)) == 1
+    assert report["applied"] == [0, 1, 2] and report["ticks_waited"] == 1
+    assert report["single_tick"] is True and report["expected_undo_steps"] == 1
+    assert report["results"][0]["result"]["track_index"] == 2
+    assert inst._song.tracks[2].clip_slots[0].clip.name == "Riff"
+
+
+def test_verified_writes_apply_in_the_batch_tick_and_are_checked_later(inst):
     worker, replies = start_request(inst, batch(
         ("set_tempo", {"tempo": 90}),
         ("create_clip", {"track_index": 0, "clip_index": 1}),
         ("set_clip_name", {"track_index": 0, "clip_index": 1, "name": "A"}),
-        ("set_tempo", {"tempo": 95}),
+        ("set_song_settings", {"metronome": True}),
     ))
-    inst.update_display()   # starts set_tempo; its readback waits for a tick
-    assert inst._song.log == ["begin", ("tempo", 90.0)]
-    inst.update_display()   # verifies it, runs the sync entries, starts the second write
-    assert inst._song.log[-1] == ("tempo", 95.0) and "end" not in inst._song.log
-    inst.update_display()
-    response = finish_request(worker, replies)
-    report = response["result"]
-    assert report["applied"] == [0, 1, 2, 3] and report["ticks_waited"] == 2
+    tick(inst)
+    assert inst._song.log == ["begin", ("tempo", 90.0), ("create_clip", 4.0), ("name", "A"), "end", TICK_END]
+    assert inst._song.metronome is True and not replies
+    tick(inst)
+    report = finish_request(worker, replies)["result"]
+    assert report["applied"] == [0, 1, 2, 3] and report["ticks_waited"] == 1
     assert report["results"][0]["result"] == {"tempo": 90.0}
-    assert inst._song.log.count("begin") == 1 and inst._song.log[-1] == "end"
+    assert len(undo_steps(inst._song.log)) == 1 and report["expected_undo_steps"] == 1
 
 
 def test_mcp_tool_alias_is_accepted(inst):
@@ -290,7 +371,7 @@ def test_batches_cannot_nest_or_contain_undo(inst):
     for entry in (("batch_commands", inner["params"]), ("undo", {}), ("redo", {})):
         response = inst._execute_command(batch(("set_tempo", {"tempo": 100}), entry))
         assert response["error"]["code"] == "batch_invalid"
-        assert "cannot be nested" in response["message"] or "is itself one undo step" in response["message"]
+        assert "cannot be nested" in response["message"] or "opens its own undo step" in response["message"]
     assert writes(inst._song) == []
 
 
@@ -328,6 +409,40 @@ def test_total_notes_are_capped(rs, inst, monkeypatch):
     assert writes(inst._song) == []
 
 
+@pytest.mark.parametrize("first,second", [
+    (("set_tempo", {"tempo": 90}), ("set_song_settings", {"tempo": 100, "metronome": True})),
+    (("set_track_mixer", {"target_id": "t1", "mute": True}), ("set_track_mixer", {"target_id": "t1", "mute": False})),
+    (("set_track_mixer", {"target_id": "t1", "volume": 0.5}), ("set_track_mixer", {"target_id": "t1", "volume_db": -6})),
+    (("set_track_mixer", {"target_id": "t1", "sends": {"0": 0.2}}), ("set_track_mixer", {"target_id": "t1", "sends": {"0": 0.3}})),
+    (("set_device_parameter_value", {"target_id": "t", "device_id": "d", "parameter_index": 0, "parameter_id": "p", "value": 1}),
+     ("set_device_parameter_value", {"target_id": "t", "device_id": "d", "parameter_index": 0, "parameter_id": "p", "value": 2})),
+    (("edit_structure", {"action": "rename_track", "target_id": "t1", "name": "A"}),
+     ("edit_structure", {"action": "rename_track", "target_id": "t1", "name": "B"})),
+    (("modify_notes", {"target_id": "t", "location": "session", "clip_index": 0, "clip_id": "c", "notes": [{"note_id": 3, "velocity": 90}]}),
+     ("modify_notes", {"target_id": "t", "location": "session", "clip_index": 0, "clip_id": "c", "notes": [{"note_id": 3, "pitch": 61}]})),
+])
+def test_two_verified_writes_to_one_target_are_refused(inst, first, second):
+    """Checks run after the whole batch, so the first write's check would see the second value."""
+    response = inst._execute_command(batch(first, second))
+    assert response["error"]["code"] == "batch_invalid"
+    assert "already written by command 0" in response["message"]
+    assert [e["index"] for e in details(response)["errors"]] == [1]
+    assert writes(inst._song) == []
+
+
+def test_disjoint_verified_targets_are_accepted(rs):
+    mixer_a = rs.batch_verified_targets("set_track_mixer", {"target_id": "t1", "mute": True, "sends": {"1": 0.5}})
+    mixer_b = rs.batch_verified_targets("set_track_mixer", {"target_id": "t1", "solo": True, "sends": {"0": 0.5}})
+    rename = rs.batch_verified_targets("edit_structure", {"action": "rename_track", "target_id": "t1", "name": "x"})
+    assert not set(mixer_a) & set(mixer_b) and not set(mixer_a) & set(rename)
+    assert rs.batch_verified_targets("create_clip", {"track_index": 0, "clip_index": 0}) == []
+
+
+def test_exclusive_solo_is_not_batchable(inst):
+    response = inst._execute_command(batch(("set_track_mixer", {"target_id": "t1", "solo": True, "exclusive_solo": True})))
+    assert response["error"]["code"] == "batch_invalid" and "exclusive_solo is not batchable" in response["message"]
+
+
 # ---------------------------------------------------------------- failures while running
 
 def test_failure_mid_batch_stops_and_reports_what_was_applied(inst):
@@ -340,9 +455,10 @@ def test_failure_mid_batch_stops_and_reports_what_was_applied(inst):
     report = details(response)
     assert (report["applied"], report["failed"], report["not_run"]) == ([0], [1], [2])
     assert report["results"][1]["error"]["message"] == "No clip in slot"
-    assert report["undo_reverts_batch"] is True
+    assert report["results"][1]["error"]["phase"] == "apply"
+    assert report["expected_undo_steps"] == 1 and report["single_tick"] is True
     assert "stopped at command 1 (add_notes_to_clip): No clip in slot" in response["message"]
-    assert "Applied: 0" in response["message"] and "One undo reverts" in response["message"]
+    assert "Applied: 0" in response["message"] and "Expected one undo step" in response["message"]
     assert inst._song.log == ["begin", ("create_clip", 4.0), "end"]
 
 
@@ -362,8 +478,31 @@ def test_stop_on_error_false_continues_after_a_clean_failure(inst):
 def test_first_entry_failing_advises_against_undo(inst):
     response = inst._execute_command(batch(("set_clip_name", {"track_index": 0, "clip_index": 0, "name": "x"})))
     report = details(response)
-    assert report["applied"] == [] and report["undo_reverts_batch"] is False
+    assert report["applied"] == [] and report["expected_undo_steps"] == 0
     assert "do not call undo" in report["undo"]
+
+
+def test_uncertain_failure_stops_even_without_stop_on_error(inst):
+    class StuckTrackSong(Song):
+        def create_midi_track(self, index):
+            Song.create_midi_track(self, index)
+            def refuse(length):
+                raise RuntimeError("clip refused")
+            self.tracks[-1].clip_slots[0].create_clip = refuse
+        def delete_track(self, index):
+            raise RuntimeError("cannot delete")
+    inst._song = StuckTrackSong()
+    response = inst._execute_command(batch(
+        ("edit_structure", {"action": "create_track", "clip_length": 4}),
+        ("set_track_name", {"track_index": 0, "name": "never"}),
+        stop_on_error=False,
+    ))
+    report = details(response)
+    assert report["results"][0]["error"]["rollback_complete"] is False
+    assert (report["applied"], report["failed"], report["not_run"]) == ([], [0], [1])
+    # The half-created track is inside the batch's one undo step.
+    assert report["expected_undo_steps"] == 1 and "left partial changes" in report["undo"]
+    assert ("track_name", "never") not in inst._song.log
 
 
 class ClampedTempoSong(Song):
@@ -389,22 +528,28 @@ def run_ticks(inst, command, ticks):
     return finish_request(worker, replies)
 
 
-def test_verified_entry_failure_rolls_that_entry_back_and_stops(inst):
+def test_failed_check_rolls_back_on_a_later_tick_and_undo_layout_is_unknown(inst):
     inst._song = ClampedTempoSong()
-    response = run_ticks(inst, batch(
+    worker, replies = start_request(inst, batch(
         ("create_clip", {"track_index": 0, "clip_index": 0}),
         ("set_tempo", {"tempo": 250}),
-        ("set_clip_name", {"track_index": 0, "clip_index": 0, "name": "never"}),
-    ), 3)
-    report = details(response)
-    assert report["results"][1]["error"]["code"] == "mutation_failed"
-    assert report["results"][1]["error"]["rollback_complete"] is True
-    assert (report["applied"], report["not_run"]) == ([0], [2])
-    assert inst._song.tempo == 120.0
-    assert inst._song.log.count("begin") == 1 and inst._song.log[-1] == "end"
+        ("set_clip_name", {"track_index": 0, "clip_index": 0, "name": "kept"}),
+    ))
+    for _ in range(3):
+        tick(inst)
+    report = details(finish_request(worker, replies))
+    error = report["results"][1]["error"]
+    assert (error["code"], error["phase"], error["rollback_complete"]) == ("mutation_failed", "verify", True)
+    # The later entries had already run in the batch tick and stay applied.
+    assert (report["applied"], report["failed"], report["not_run"]) == ([0, 2], [1], [])
+    assert inst._song.tempo == 120.0 and inst._song.tracks[0].clip_slots[0].clip.name == "kept"
+    # The restore ran a tick later: in Live that may be a second undo step, so nothing is promised.
+    assert len(undo_steps(inst._song.log)) == 2
+    assert report["single_tick"] is False and report["expected_undo_steps"] is None
+    assert "rolled back on a later tick" in report["undo"]
 
 
-def test_incomplete_rollback_stops_even_without_stop_on_error(inst):
+def test_incomplete_rollback_after_the_batch_is_reported(inst):
     inst._song = ClampedTempoSong()
     inst._song.refuse_restore = True
     response = run_ticks(inst, batch(
@@ -414,26 +559,26 @@ def test_incomplete_rollback_stops_even_without_stop_on_error(inst):
     ), 3)
     report = details(response)
     assert report["results"][0]["error"]["rollback_complete"] is False
-    assert report["not_run"] == [1] and report["applied"] == []
-    # Nothing completed, but the partial write is inside the batch's undo step.
-    assert report["undo_reverts_batch"] is True and "partial changes left by command(s) 0" in report["undo"]
+    assert (report["applied"], report["failed"]) == ([1], [0])
+    assert report["expected_undo_steps"] is None and "left partial changes" in report["undo"]
 
 
-def test_cancelled_batch_restores_waiting_entry_and_closes_undo_step(inst):
+def test_cancelled_check_leaves_the_batch_applied_and_writes_nothing_late(inst):
     worker, replies = start_request(inst, batch(
         ("create_clip", {"track_index": 0, "clip_index": 0}),
         ("set_tempo", {"tempo": 90}),
-        ("set_clip_name", {"track_index": 0, "clip_index": 0, "name": "never"}),
+        ("set_clip_name", {"track_index": 0, "clip_index": 0, "name": "kept"}),
     ))
-    inst.update_display()
+    tick(inst)
+    applied = list(inst._song.log)
     request, _ = inst._active_deferred
     request.cancel("deadline")
     assert "outcome unknown" in finish_request(worker, replies)["message"]
-    inst.update_display()
-    assert inst._song.tempo == 120.0           # the waiting entry restored itself
-    assert inst._song.tracks[0].clip_slots[0].has_clip   # completed entries stay (one undo reverts them)
-    assert inst._song.log[-1] == "end" and inst._song.log.count("begin") == 1
-    assert ("name", "never") not in inst._song.log
+    tick(inst)
+    # No rollback on the later tick: the batch stays one (unverified) undo step.
+    assert inst._song.log == applied + [TICK_END]
+    assert inst._song.tempo == 90.0 and inst._song.tracks[0].clip_slots[0].clip.name == "kept"
+    assert len(undo_steps(inst._song.log)) == 1
 
 
 def test_host_without_undo_grouping_says_so(inst):
@@ -442,8 +587,19 @@ def test_host_without_undo_grouping_says_so(inst):
     inst._song = Ungrouped()
     response = inst._execute_command(batch(("create_clip", {"track_index": 0, "clip_index": 0})))
     assert "begin" not in inst._song.log and "end" not in inst._song.log
-    assert response["result"]["undo_reverts_batch"] is False
-    assert "did not group" in response["result"]["undo"]
+    report = response["result"]
+    assert report["undo_grouped"] is False and report["expected_undo_steps"] is None
+    assert "no begin/end_undo_step" in report["undo"]
+
+
+def test_failing_end_undo_step_is_reported(inst):
+    def broken_end():
+        raise RuntimeError("end refused")
+    inst._song.end_undo_step = broken_end
+    response = inst._execute_command(batch(("create_clip", {"track_index": 0, "clip_index": 0})))
+    report = details(response)
+    assert report["applied"] == [0] and report["ok"] is False and report["expected_undo_steps"] is None
+    assert "closing its undo step failed: end refused" in response["message"]
 
 
 def test_batch_gets_the_long_request_timeout(rs, inst):

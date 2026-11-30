@@ -940,16 +940,26 @@ def lom_matches_owner(owner, node_kind, obj, live_class):
 #   rejects the whole batch and nothing executes. Live state (does the slot
 #   hold a clip? is the identity current?) is checked when the entry runs,
 #   because earlier entries may create that state.
-# * Undo: _execute_command opens one undo step around the batch. Entries run
-#   through _execute_command_body, which never opens its own.
-# * Verified writes (set_tempo, set_track_mixer, edit_structure, ...) settle
-#   on a later display tick. They run in order and each is polled exactly as
-#   _advance_operation polls a lone command, while the batch's undo step
-#   stays open; synchronous entries after a settled one run in that tick.
-# * Failure: execution stops at the first failed entry (stop_on_error), and
+# * One tick: Live closes an open undo step when a display tick ends (seen on
+#   Live 12.2.2: a batch spread over two ticks became two undo steps). So the
+#   batch opens its own begin/end pair (_execute_command does not) and runs
+#   every entry's mutation inside it, in order, in one main-thread call. Each
+#   entry sees what earlier ones created at once (a new track in song.tracks,
+#   a new clip in its slot), as the handlers' own creation checks require.
+#   Every batchable command mutates synchronously; commands that need a tick
+#   between mutation and the next step (browser loads, locators, transport)
+#   are not batchable.
+# * Verification: the deferred part of verified writes (set_tempo,
+#   set_track_mixer, edit_structure, ...) is polled on later ticks, after the
+#   undo step closed. A failed check rolls its entry back on that later tick,
+#   which may become a separate undo step; the report then says the undo
+#   layout is unknown. Two verified writes to one target in a batch are
+#   refused, since the earlier one's check would see the later value.
+# * Failure: a synchronous failure stops the batch (stop_on_error), and
 #   always after a failure whose rollback is incomplete or whose outcome is
-#   unknown. Completed entries are not rolled back automatically; each entry
-#   keeps its own rollback guarantees and one undo reverts the whole batch.
+#   unknown. Completed entries are not rolled back automatically. A batch
+#   cancelled while verifying writes nothing more: its entries stay applied,
+#   unverified, inside the one undo step.
 
 BATCH_MAX_COMMANDS = 64
 # Notes one batch may validate and write, bounding Live's main-thread time.
@@ -1086,8 +1096,9 @@ def _batch_check_song_settings(params):
 def _batch_check_mixer(params):
     if "volume" in params and "volume_db" in params:
         raise ValueError("Specify volume or volume_db, not both")
-    if params.get("exclusive_solo") and params.get("solo") is not True:
-        raise ValueError("exclusive_solo requires solo=true")
+    if params.get("exclusive_solo"):
+        # It also writes solo on unnamed tracks, which another entry may target.
+        raise ValueError("exclusive_solo is not batchable; call set_track_mixer on its own")
     if not (set(params) & {"volume", "volume_db", "panning", "mute", "solo", "arm"} or params.get("sends")):
         raise ValueError("No mixer changes requested")
 
@@ -1120,7 +1131,8 @@ _BATCH_CLIP = ("track_index", "clip_index")
 # An extra check may return how many notes the entry writes, or the
 # validated notes themselves (ValidatedNotes).
 BATCH_COMMAND_SPECS = {
-    # Synchronous edits: they complete within the tick they run in.
+    # Every entry mutates synchronously, in the batch's one tick.
+    # Plain edits: nothing left to check afterwards.
     "create_midi_track": ((), ("index",), None),
     "create_audio_track": ((), ("index",), None),
     "set_track_name": (("track_index", "name"), (), None),
@@ -1132,7 +1144,7 @@ BATCH_COMMAND_SPECS = {
     "delete_clip": (_BATCH_CLIP, (), None),
     "duplicate_session_clip_to_arrangement": (_BATCH_CLIP + ("destination_time",), (), None),
     "set_device_parameter": (("track_index", "device_index", "parameter_index", "value"), (), None),
-    # Verified writes: they settle on a later display tick.
+    # Verified writes: their readback check runs on a later display tick.
     "set_tempo": (("tempo",), (), None),
     "set_song_settings": ((), SONG_SETTING_FIELDS, _batch_check_song_settings),
     "set_track_mixer": (("target_id",), MIXER_EDIT_FIELDS, _batch_check_mixer),
@@ -1161,6 +1173,32 @@ def batch_entry_check(command_type, params):
     if isinstance(result, ValidatedNotes):
         return dict(params, notes=result), len(result)
     return params, result or 0
+
+
+def batch_verified_targets(command_type, params):
+    """What a verified entry writes, as comparable keys (identities or the song).
+
+    Its readback check runs after the whole batch, so a later entry writing
+    the same target would make it fail and roll back. Writes through
+    index-addressed commands cannot be matched to identities and are not listed.
+    """
+    if command_type == "set_tempo":
+        return [("song", "tempo")]
+    if command_type == "set_song_settings":
+        return [("song", key) for key in params]
+    if command_type == "set_track_mixer":
+        target = params["target_id"]
+        keys = [(target, "volume" if key == "volume_db" else key)
+                for key in ("volume", "volume_db", "panning", "mute", "solo", "arm") if key in params]
+        return keys + [(target, "send", index) for index in params.get("sends", {})]
+    if command_type == "set_device_parameter_value":
+        return [(params["parameter_id"], "value")]
+    if command_type == "modify_notes":
+        return [(params["clip_id"], "note", edit["note_id"]) for edit in params["notes"]]
+    if command_type == "edit_structure" and params["action"].startswith("rename_"):
+        owner = {"rename_scene": "scene_id", "rename_clip": "clip_id"}.get(params["action"], "target_id")
+        return [(params[owner], "name")]
+    return []
 
 
 def batch_summary(result):
@@ -1211,109 +1249,149 @@ def index_ranges(indices):
 
 
 class _BatchRun(object):
-    """Runs preflighted batch entries in order inside the request's open undo step.
+    """Applies preflighted batch entries in one main-thread call, then verifies them.
 
-    advance() executes entries until one must wait for a display tick (a
-    verified write) or the batch ends. The DeferredOperation returned for a
-    waiting batch calls advance() again on later ticks.
+    apply() runs every entry's mutation in order inside one begin/end undo
+    pair, all within the caller's display tick. verify() polls the deferred
+    readback checks of verified writes on later ticks, after that undo step
+    has closed; it is the step of the DeferredOperation the batch returns.
     """
 
-    def __init__(self, script, entries, stop_on_error, grouped):
+    def __init__(self, script, entries, stop_on_error):
         self.script = script
         self.entries = entries
         self.stop_on_error = stop_on_error
-        self.grouped = grouped
         self.records = [None] * len(entries)
-        self.position = 0
-        self.active = None
+        self.pending = []
         self.stopped = False
+        self.grouped = False
+        self.undo_error = None
+        self.late = []
         self.ticks = 0
+        self.apply_ms = None
         self.started = _command_clock()
 
-    def advance(self):
-        if self.active is not None:
-            self.ticks += 1
-            if not self._settle_active():
-                return _WAIT_FOR_TICK
-        while self.position < len(self.entries) and not self.stopped:
-            index = self.position
-            self.position += 1
-            command_type, params = self.entries[index]
-            response = self.script._execute_command_body({"type": command_type, "params": params})
-            success = response.get("status") == "success"
-            if success and isinstance(response.get("result"), DeferredOperation):
-                self.active = (index, response["result"])
-                return _WAIT_FOR_TICK
-            if success:
-                self._record_ok(index, response.get("result"))
-            else:
-                self._record_error(index, response)
-        return self._finish()
+    def apply(self):
+        song = self.script._song
+        begin = getattr(song, "begin_undo_step", None)
+        end = getattr(song, "end_undo_step", None)
+        self.grouped = callable(begin) and callable(end)
+        if self.grouped:
+            begin()  # if this raises, nothing ran and the caller reports the error
+        try:
+            for index, (command_type, params) in enumerate(self.entries):
+                if self.stopped:
+                    break
+                response = self.script._execute_command_body({"type": command_type, "params": params})
+                result = response.get("result")
+                if response.get("status") != "success":
+                    self._record_error(index, response, "apply")
+                elif isinstance(result, DeferredOperation):
+                    self.pending.append((index, result))
+                else:
+                    self._record_ok(index, result)
+        finally:
+            if self.grouped:
+                try:
+                    end()
+                except Exception as error:
+                    self.undo_error = str(error)[:BATCH_MESSAGE_LIMIT]
+            self.apply_ms = round((_command_clock() - self.started) * 1000.0, 1)
 
-    def _settle_active(self):
-        """Poll the waiting entry once, mirroring _advance_operation; True when it settled."""
-        index, operation = self.active
+    def verify(self):
+        self.ticks += 1
+        waiting = []
+        for index, operation in self.pending:
+            if not self._settle(index, operation):
+                waiting.append((index, operation))
+        self.pending = waiting
+        return _WAIT_FOR_TICK if waiting else self.finish()
+
+    def _settle(self, index, operation):
+        """Poll one check, mirroring _advance_operation; True once it settled."""
         try:
             result = operation.poll()
             if result is _WAIT_FOR_TICK:
                 return False
-            self.active = None
             operation.close()
             self._record_ok(index, result)
         except Exception as error:
-            self.active = None
+            # The entry's own rollback (if any) runs now, on a later tick.
             response = self.script._command_error_response(self.entries[index][0], error)
             try:
                 operation.close(failed=True)
             except Exception as cleanup_error:
                 response["error"]["details"]["cleanup_error"] = str(cleanup_error)
                 response["error"]["details"]["rollback_complete"] = False
-            self._record_error(index, response)
+            self._record_error(index, response, "verify")
         return True
 
     def cleanup(self, failed):
-        """The batch ended early (cancelled, timed out): let a waiting entry restore itself."""
-        if self.active is not None:
-            index, operation = self.active
-            self.active = None
-            operation.close(failed=True)
+        """Cancelled or timed out while verifying: close the checks without rolling back.
+
+        The writes ran inside the batch's one undo step. A rollback now would
+        land on a later tick, outside it, so the entries stay applied (unverified).
+        """
+        pending, self.pending = self.pending, []
+        for index, operation in pending:
+            try:
+                operation.close(failed=False)
+            except Exception as error:
+                self.script._log_command_error("Batch check cleanup failed", error)
 
     def _record_ok(self, index, result):
         self.records[index] = {"index": index, "type": self.entries[index][0], "status": "ok",
                                "result": batch_summary(result)}
 
-    def _record_error(self, index, response):
+    def _record_error(self, index, response, phase):
         error = batch_error(response)
+        error["phase"] = phase
         self.records[index] = {"index": index, "type": self.entries[index][0], "status": "error", "error": error}
-        if self.stop_on_error or error.get("rollback_complete") is False or error["code"] in BATCH_UNCERTAIN_CODES:
+        if phase == "verify":
+            self.late.append(index)
+        elif self.stop_on_error or error.get("rollback_complete") is False or error["code"] in BATCH_UNCERTAIN_CODES:
             self.stopped = True
 
-    def _finish(self):
+    def _undo_layout(self, changed):
+        """(expected undo steps or None when unknown, advice); never claims more than is known."""
+        if not changed:
+            return 0, "Nothing was changed; do not call undo (it would revert an earlier, unrelated action)"
+        if not self.grouped:
+            return None, "This host has no begin/end_undo_step, so each change may be its own undo step; inspect the set before undoing"
+        if self.undo_error:
+            return None, "Closing the batch's undo step failed (%s); inspect the set before undoing" % self.undo_error
+        if self.late:
+            return None, ("Command(s) %s failed their check after the batch ran and were rolled back on a later "
+                          "tick, which may be a separate undo step; inspect the set before undoing" % index_ranges(self.late))
+        return 1, ("Expected one undo step: every change ran in one tick inside one begin/end pair. Live usually "
+                   "keeps that as one step, but it is not verified; check get_undo_state or Live's Edit menu")
+
+    def finish(self):
         records = [record or {"index": i, "type": self.entries[i][0], "status": "not_run"}
                    for i, record in enumerate(self.records)]
         applied = [r["index"] for r in records if r["status"] == "ok"]
         failed = [r["index"] for r in records if r["status"] == "error"]
         partial = [i for i in failed if records[i]["error"].get("rollback_complete") is False]
-        if self.grouped and (applied or partial):
-            advice = "One undo reverts this whole batch"
-            if partial:
-                advice += ", including partial changes left by command(s) " + index_ranges(partial)
-        elif applied or partial:
-            advice = "This host did not group the batch into one undo step; inspect the set before undoing"
-        else:
-            advice = "Nothing was changed; do not call undo (it would revert an earlier, unrelated action)"
-        report = {"ok": not failed, "count": len(records), "applied": applied, "failed": failed,
-                  "not_run": [r["index"] for r in records if r["status"] == "not_run"],
-                  "undo_reverts_batch": bool(self.grouped and (applied or partial)), "undo": advice,
+        steps, advice = self._undo_layout(bool(applied or partial or self.late))
+        if partial:
+            advice += ". Command(s) %s left partial changes" % index_ranges(partial)
+        report = {"ok": not failed and not self.undo_error, "count": len(records), "applied": applied,
+                  "failed": failed, "not_run": [r["index"] for r in records if r["status"] == "not_run"],
+                  "single_tick": not self.late, "undo_grouped": self.grouped and not self.undo_error,
+                  "expected_undo_steps": steps, "undo": advice, "apply_ms": self.apply_ms,
                   "elapsed_ms": round((_command_clock() - self.started) * 1000.0, 1),
                   "ticks_waited": self.ticks, "results": records}
-        if not failed:
+        if report["ok"]:
             return report
-        last = records[failed[-1]]
-        if self.stopped:
+        stops = [i for i in failed if records[i]["error"]["phase"] == "apply"]
+        if not failed:
+            message = "Batch ran, but closing its undo step failed: " + self.undo_error
+        elif self.stopped and stops:
+            last = records[stops[-1]]
             message = "Batch stopped at command %d (%s): %s" % (last["index"], last["type"], last["error"]["message"])
-            if len(failed) > 1:
-                message += " (earlier failures: %s)" % index_ranges(failed[:-1])
+            others = [i for i in failed if i != stops[-1]]
+            if others:
+                message += " (other failures: %s)" % index_ranges(others)
         else:
             first = records[failed[0]]
             message = "Batch finished with %d failed command(s) (%s); first: command %d (%s): %s" % (
@@ -1719,7 +1797,8 @@ class AbletonMCP(ControlSurface):
     def _execute_command(self, command):
         command_type = command.get("type") if isinstance(command, dict) else None
         begin = end = None
-        if self._is_mutating_command(command_type) and command_type not in ("undo", "redo"):
+        # batch_commands opens and closes its own undo step within one tick.
+        if self._is_mutating_command(command_type) and command_type not in ("undo", "redo", "batch_commands"):
             song = getattr(self, "_song", None)
             begin = getattr(song, "begin_undo_step", None)
             end = getattr(song, "end_undo_step", None)
@@ -2781,15 +2860,13 @@ class AbletonMCP(ControlSurface):
     # ── Batches and undo history ───────────────────────────────────────────
 
     def _cmd_batch_commands(self, params):
-        """Run preflighted entries in order; _execute_command wraps them in one undo step."""
+        """Apply every entry now, in this tick and one undo step; verify on later ticks."""
         entries, stop_on_error = self._preflight_batch(params)
-        song = self._song
-        grouped = callable(getattr(song, "begin_undo_step", None)) and callable(getattr(song, "end_undo_step", None))
-        run = _BatchRun(self, entries, stop_on_error, grouped)
-        result = run.advance()
-        if result is _WAIT_FOR_TICK:
-            return DeferredOperation(run.advance, run.cleanup, max_ticks=BATCH_MAX_TICKS)
-        return result
+        run = _BatchRun(self, entries, stop_on_error)
+        run.apply()
+        if run.pending:
+            return DeferredOperation(run.verify, run.cleanup, max_ticks=BATCH_MAX_TICKS)
+        return run.finish()
 
     def _batch_refusal(self, command_type):
         if command_type in BATCH_COMMAND_SPECS:
@@ -2797,7 +2874,7 @@ class AbletonMCP(ControlSurface):
         if command_type == "batch_commands":
             return "batch_commands cannot be nested"
         if command_type in ("undo", "redo"):
-            return command_type + " cannot run inside a batch; the batch is itself one undo step"
+            return command_type + " cannot run inside a batch; the batch opens its own undo step"
         if command_type not in SCRIPT_CAPABILITIES:
             return "Unknown command: " + command_type[:64]
         if not self._is_mutating_command(command_type):
@@ -2815,7 +2892,7 @@ class AbletonMCP(ControlSurface):
         stop_on_error = params.get("stop_on_error", True)
         if type(stop_on_error) is not bool:
             raise ValueError("stop_on_error must be a JSON boolean")
-        entries, errors, notes = [], [], 0
+        entries, errors, notes, written = [], [], 0, {}
         for index, entry in enumerate(commands):
             command_type = entry.get("type") if isinstance(entry, dict) else None
             try:
@@ -2832,6 +2909,12 @@ class AbletonMCP(ControlSurface):
                 notes += entry_notes
                 category = structure_category(entry_params["action"]) if command_type == "edit_structure" else None
                 self._check_safety(command_type, category)
+                targets = batch_verified_targets(command_type, entry_params)
+                clash = next((written[key] for key in targets if key in written), None)
+                if clash is not None:
+                    raise ValueError("writes a target already written by command %d; that command's readback "
+                                     "check runs after the whole batch and would fail" % clash)
+                written.update((key, index) for key in targets)
                 entries.append((command_type, run_params))
             except Exception as error:
                 # Fail closed: anything unexpected while validating also rejects the batch.
