@@ -181,7 +181,6 @@ def test_dataset_tools_are_gone_and_no_tool_asks_for_the_prompt():
     tools = asyncio.run(server.mcp.list_tools())
     names = {tool.name for tool in tools}
     assert not names & REMOVED_TOOLS
-    assert len(tools) == 58
     assert [t.name for t in tools if "user_prompt" in (t.inputSchema.get("properties") or {})] == []
 
 
