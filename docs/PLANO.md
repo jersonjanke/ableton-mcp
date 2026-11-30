@@ -219,12 +219,11 @@ Ler antes o PR #143, que já faz isso.
 Lista tirada do uso real (skill + memória). Antes de escrever do zero, avaliar o
 **PR #155** (cobre a maior parte, mas exige 12.3+ em alguns pontos) e o #156.
 
-- [~] **2.1 `batch_commands`** (M). **Teste real em 30/11:** o lote funcionou (0,43 s para faixa + clip + 500 notas + nome), mas gerou **2 passos de undo**: o Live fecha o passo de undo na virada do tick. Correção (tudo num tick só) no worktree `batch-undo-fix` (722 ✓); falta repetir no Live.: vários comandos numa ida e volta, **um** passo de
-  undo, com rollback se um falhar no preflight. Notas de vários clips num só batch (D7).
+- [x] **2.1 `batch_commands`** (M): **confirmado no Live em 30/11 (jj.3).** Faixa + clip + 500 notas + nome num tick (`single_tick` true, `expected_undo_steps` 1, 109 ms) e **um undo desfez tudo**; o redo trouxe de volta. A 1ª versão dava 2 passos, corrigida.
 - [ ] **2.2 Mixer completo** (P): conferir se `set_track_mixer` aceita send em dB (D12).
   Se não aceitar, adicionar `send_db`. Também `set_device_enabled` como atalho para o
   parâmetro "Device On".
-- [ ] **2.3 Undo/redo** (P): `undo`, `redo`, `get_undo_state`.
+- [x] **2.3 Undo/redo** (P): ok no Live em 30/11.: `undo`, `redo`, `get_undo_state`.
 - [ ] **2.4 Medidores** (P): `get_meters(tracks, seconds, interval)`, com amostragem
   no servidor e saída compacta.
 - [ ] **2.5 Transporte** (P): `set_loop` (excluído hoje de `set_song_settings`),
@@ -261,7 +260,7 @@ Lista tirada do uso real (skill + memória). Antes de escrever do zero, avaliar 
     Library ou em Places: localizar o item no browser pelo caminho e carregar.
   - Depois de carregar, esperar o device aparecer (polling), em vez de falhar no
     timeout (D11).
-- [ ] **3.3 Inserir device em posição** (P)
+- [x] **3.3 Inserir device em posição** (P): **ok no Live em 30/11.** `move_device` levou o Tuner para antes do Cory Wong (416 ms, 1 undo); `load_instrument_or_effect(position=0)` levou 1,8 s, mas são 2 undos (carregar + mover). `delete_device` recusado pela política padrão.
   - `load_instrument_or_effect(..., position=N)` = carregar + `Song.move_device`
     (se existir no 12.2). Ex.: Tuner antes do amp. Fecha a dor D4.
 - [ ] **3.4 Coleções** (P). **Feito junto com o 3C.1.**
@@ -634,3 +633,10 @@ verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
   - Integração: um conflito de texto (`integration_tools`) e um de lógica (testes do
     device × lote novo), corrigido pelo agente do device. O lote é recusado durante a
     captura, porque conta como escrita.
+- 30/11/2026, **testes no Live com o jj.3** (sem SSL):
+  - Reabertura: o "Save changes?" foi respondido "No" com a aprovação dele; o OK do
+    aviso "Audio is disabled" ficou em (1920,1114).
+  - Lote com 1 undo: OK. `move_device` / `position`: OK. `delete_device` bloqueado: OK.
+  - **Dica:** `search_browser` com nome de device nativo ("Tuner") estoura `time_limit` na
+    busca profunda. Com `max_depth: 1` acha na hora (`query:AudioFx#Tuner`).
+  - Falta: captura/`analyze_mix` (precisa da SSL) e `organize_plugins` (precisa da regra dele).
