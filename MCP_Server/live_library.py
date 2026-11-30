@@ -368,9 +368,12 @@ def read_installed_plugins(plugins_db: Path | str) -> dict[str, Any]:
     try:
         _require_columns(connection, "plugins", _PLUGINS_COLUMNS, plugins_db)
         _require_columns(connection, "plugin_modules", _MODULES_COLUMNS, plugins_db)
+        # Optional: "<size hex>:<mtime hex>" of the module file at scan time.
+        module_columns = {row[1] for row in connection.execute("PRAGMA table_info(plugin_modules)")}
+        fingerprint = "m.fingerprint" if "fingerprint" in module_columns else "NULL"
         rows = connection.execute(
             "SELECT p.plugin_id, p.dev_identifier, p.name, p.vendor, p.version, p.subcategories, "
-            "p.enabled, m.path, m.arch FROM plugins AS p "
+            f"p.enabled, m.path, m.arch, {fingerprint} FROM plugins AS p "
             "LEFT JOIN plugin_modules AS m ON m.module_id = p.module_id").fetchall()
         orphans = [path for (path,) in connection.execute(
             "SELECT m.path FROM plugin_modules AS m WHERE NOT EXISTS "
@@ -380,7 +383,7 @@ def read_installed_plugins(plugins_db: Path | str) -> dict[str, Any]:
     finally:
         connection.close()
     plugins = []
-    for plugin_id, dev_id, name, vendor, version, subcategories, enabled, path, arch in rows:
+    for plugin_id, dev_id, name, vendor, version, subcategories, enabled, path, arch, fingerprint in rows:
         fmt = device_format(dev_id) if dev_id else _MODULE_ARCH.get(arch or 0, "unknown")
         kind = device_kind(dev_id)
         if kind == "unknown" and subcategories:
@@ -389,7 +392,7 @@ def read_installed_plugins(plugins_db: Path | str) -> dict[str, Any]:
         plugins.append({
             "plugin_id": plugin_id, "dev_identifier": dev_id or "", "name": name or "",
             "vendor": vendor or "", "version": version or "", "format": fmt, "kind": kind,
-            "path": path or "", "enabled": bool(enabled),
+            "path": path or "", "enabled": bool(enabled), "fingerprint": fingerprint or "",
         })
     return {"plugins": plugins, "modules_without_plugin": orphans}
 
