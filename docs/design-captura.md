@@ -531,6 +531,14 @@ Pré-requisitos e preparação do set:
   - Capturar e comparar as notas da faixa MIDI antes e depois (`get_notes`).
   - Critério: **idênticas**, e "Guitar" armada de novo no fim.
 
+**Resultado no Live real (30/11/2026, jj.6):** ver o diário do `PLANO.md`. Resumo das
+premissas que caíram:
+- `will_record_on_start` **não** serve de pré-condição: é False em slot parado mesmo com a
+  faixa armada; só fica True depois do `fire`.
+- O Session Record acende quando a gravação **começa** (depois do count-in), não no `fire`.
+- `is_playing` vira False antes de o cursor parar: esperar o cursor assentar antes de
+  restaurar `current_song_time`.
+
 **Aceitação** (o "pronto quando" do 1.1):
 - **A1** `capture_audio` em 8 compassos → WAV na pasta de capturas;
   `get_session_snapshot` + `get_transport` + armadas + seleção **iguais** antes e depois.

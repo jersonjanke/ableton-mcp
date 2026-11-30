@@ -180,7 +180,7 @@ Ler antes o PR #143, que já faz isso.
     (hoje 484 WAVs lá).
   - Do PR #143 (MIT, Erik Jacobs) servem as ideias e os testes; o núcleo será reescrito.
   - As decisões do Jerson estão na seção 9 do desenho.
-- [ ] **1.1 Captura por resample** (G)
+- [x] **1.1 Captura por resample** (G) — testada no Live real em 30/11/2026 (jj.6), ver o diário
   - `capture_audio(start_beat, end_beat)` cria a faixa temporária "MCP Resample"
     (entrada Resampling, monitoramento Off), desarma **todas** as outras faixas (D8),
     desliga loop e metrônomo, grava o trecho em tempo real, lê `Clip.file_path` do WAV,
@@ -192,13 +192,13 @@ Ler antes o PR #143, que já faz isso.
     de sobrescrever outras faixas.
   - Pronto quando: um loop de 8 compassos no set de teste gera o WAV certo; o set fica
     igual ao de antes (comparar `get_session_snapshot` antes e depois).
-- [ ] **1.2 `analyze_mix`** (M)
+- [x] **1.2 `analyze_mix`** (M) — testado no Live real em 30/11/2026
   - Captura (1.1) + `ears.report`: LUFS integrado e short-term máximo, LRA, true peak,
     PLR, bandas de espectro, correlação estéreo.
   - Avisos com as metas da skill (`mix-e-master.md`: −14 LUFS / −1 dBTP). As metas
     vêm por parâmetro, com esses valores como padrão.
   - Fecha a dor D1.
-- [ ] **1.3 Comparar com referência** (P)
+- [x] **1.3 Comparar com referência** (P) — testado em 30/11/2026 (com `capture_wav`)
   - `compare_to_reference(ref_wav, start_beat, end_beat)` usa `ears.compare`, com o
     loudness igualado antes de comparar o espectro.
 - [ ] **1.4 Captura por faixa** (M)
@@ -530,6 +530,8 @@ verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
 | **Captura:** `Song.trigger_session_record(record_length)` | ✅ | plano B do 1.1 |
 | **Captura:** `Song.start_time`, `back_to_arranger`, `record_mode`, `count_in_duration` (0 = None, 1 = 1 bar, 2 = 2, 3 = 4) | ✅ | |
 | **Captura:** `Clip.file_path` / `sample_length` / `is_recording`, `ClipSlot.is_recording` | ✅ | |
+| **Captura:** `ClipSlot.will_record_on_start` | ✅ | **cuidado:** é False em todo slot parado, mesmo em faixa armada; só fica True depois do `fire`, enquanto espera para gravar (teste real de 30/11) |
+| **Captura:** `Song.session_record` | ✅ | o Live o **acende sozinho** quando o slot disparado começa a gravar, depois do count-in (não no `fire`) |
 | **Captura:** entrada "Resampling" em `available_input_routing_types` | ✅ | nomes: Resampling, faixas, Main, No Input |
 | `Application.open_dialog_count` / `press_current_dialog_button` | ✅ | **novo:** detectar e fechar o diálogo modal que trava o MCP (aviso de demo etc.). Virar item |
 | `Track.insert_device` | ❌ | só no 12.3+ |
@@ -653,3 +655,40 @@ verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
     tela depois de reabrir.
   - Correção no código: worktree `organizar-xmp` (branch `fase-3c-xmp`).
 - 30/11/2026: `organize_plugins` passou a gravar os `.xmp` (merge `e3a5add`, 928 ✓). Falta o primeiro uso real dessa versão. Sobraram 5 `.xmp` de fantasmas [1], inofensivos.
+- 30/11/2026, **captura testada no Live real com a SSL** (branch `fix/captura-will-record`, jj.4 → jj.6, 933 ✓):
+  - Set de teste: o "Untitled" do template + faixa "Calibracao" com um WAV gerado (seno de 1 kHz
+    a −20 dBFS + ruído rosa, 48 kHz). O warp automático do Live esticava o arquivo: desligado
+    com `set_clip_audio` do 1.8.1 antes de copiar para o Arrangement.
+  - **3 bugs achados e corrigidos** (cada um com teste que falha sem a correção):
+    1. `slot_not_ready` (jj.4): a pré-condição `will_record_on_start` recusava toda captura;
+       no 12.2.2 ela é False em qualquer slot parado.
+    2. `user_started_recording` falso (jj.5): com count-in de 1 compasso, o Live acende o
+       Session Record quando a gravação começa, depois da "linha de base". Agora só o Record
+       do Arrangement aborta. De quebra: take que termina cedo com o transporte rodando não
+       sai mais como `done` (decide pelos quadros).
+    3. Cursor fora do lugar (jj.6): `is_playing` vira False na hora, mas o motor de áudio
+       ainda anda alguns buffers (16,0 → 16,0427 / 16,0853). A desmontagem espera o cursor
+       parar e restaura o valor exato.
+  - **Aceitação:**
+    - A1 ✅ 8 s (16 batidas) → 384.000 quadros, 24 bits; snapshot e transporte **iguais**
+      antes e depois.
+    - A2 ✅ ΔLUFS 0,00, ΔTP 0,00, atraso **0 amostras**; o miolo é **bit a bit igual** ao
+      original, com o Limiter ligado ou não. As bordas diferem só pelos fades de 4 ms do clip
+      no Arrangement.
+    - A3 parcial: aviso `master_chain` ok; não forçamos o Limiter (seria alto).
+    - A4 ✅ `cancel_capture` no meio e servidor MCP morto no meio: o Live termina ou
+      cancela sozinho e o set fica igual. Parar à mão, metrônomo, apagar a temporária e
+      apertar Record ficaram só nos testes automáticos.
+    - A5 ✅ set não salvo grava em `Live Recordings\<data> Temp Project`, com o aviso
+      `unsaved_set`.
+    - E6 (auto-arm do Launchkey) não testado: teclado desligado.
+  - `analyze_mix` ✅ (−18,83 LUFS, aviso de 4,8 LU abaixo de −14; espectro coerente).
+    `compare_to_reference` ✅ (deltas zero contra o próprio original).
+  - **Fatos do Live descobertos:**
+    - Sem a SSL na abertura, o Live grava **"No Device"** no ASIO (`SetToNoDevice = true`)
+      e, ao religar a interface, não volta sozinho: escolher de novo em Settings → Audio.
+    - Faixa de áudio nova nasce com monitor **Off** neste setup.
+    - Ao fechar um set não salvo que gravou algo, aparece um 2º diálogo, "delete the
+      temporary files": respondido **Leave in Place**. Sobraram ~17 MB de WAVs de teste em
+      3 pastas `2026-11-30 15xxxx Temp Project`.
+
