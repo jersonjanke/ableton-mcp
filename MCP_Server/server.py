@@ -12,13 +12,15 @@ from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Dict, Any, List, Union
 
-from .telemetry import record_startup
-from .telemetry_decorator import telemetry_tool, rich_telemetry_tool
-from .dataset import dataset_enabled, get_recorder
-from .dataset.trajectory_decorator import trajectory_tool
+# Name of this fork's Remote Script folder, which is also the Control Surface
+# name shown in Live. Kept in sync with REMOTE_SCRIPT_FOLDER_NAME.
+CONTROL_SURFACE_NAME = "AbletonMCP_JJ"
 
+# 9878, not 9877: 9877 is used by the stock "AbletonMCP" Remote Script, which
+# can stay active in another Control Surface slot.
+DEFAULT_ABLETON_PORT = 9878
 ABLETON_HOST = os.environ.get("ABLETON_HOST", "localhost")
-ABLETON_PORT = int(os.environ.get("ABLETON_PORT", "9877"))
+ABLETON_PORT = int(os.environ.get("ABLETON_PORT", str(DEFAULT_ABLETON_PORT)))
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, 
@@ -39,9 +41,9 @@ class AbletonConnection:
     port: int
     sock: socket.socket = None
 
-    # One socket, several threads: tool calls run on the MCP worker while the
-    # passive poller drains events on its own thread. Serialise so their
-    # sendall/recv pairs cannot interleave.
+    # One socket, several threads: sync tools run on the event loop thread
+    # while async tools send from worker threads (asyncio.to_thread).
+    # Serialise so their sendall/recv pairs cannot interleave.
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def connect(self) -> bool:
@@ -189,13 +191,7 @@ class AbletonConnection:
 async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
     """Manage server startup and shutdown lifecycle"""
     try:
-        logger.info("AbletonMCP server starting up")
-
-        # Record startup event for telemetry
-        try:
-            record_startup()
-        except Exception as e:
-            logger.debug(f"Failed to record startup telemetry: {e}")
+        logger.info("%s server starting up (port %s)", CONTROL_SURFACE_NAME, ABLETON_PORT)
 
         script_info = None
         try:
@@ -206,73 +202,24 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
             script_info = handshake(ableton.send_command)
         except Exception as e:
             logger.warning(f"Could not connect to Ableton on startup: {str(e)}")
-            logger.warning("Make sure the Ableton Remote Script is running")
-
-        if dataset_enabled():
-            try:
-                recorder = get_recorder()
-                if recorder:
-                    logger.info(
-                        "Dataset recording enabled → Supabase session %s",
-                        recorder.session_id,
-                    )
-                from .script_handshake import script_has_capability
-                from .dataset.passive_poller import start_passive_poller
-
-                # Runs even without Live-UI events: it also settles implicit
-                # preferences for agent actions.
-                start_passive_poller()
-                if not script_has_capability("drain_passive_events"):
-                    logger.warning(
-                        "Passive Live listeners unavailable — Remote Script outdated "
-                        "or not loaded. Restart Ableton after script update."
-                    )
-            except Exception as e:
-                logger.warning(f"Failed to start dataset recorder: {e}")
-        else:
-            reason = "unknown"
-            try:
-                from .config import telemetry_config  # noqa: F401
-                from .telemetry import get_telemetry_consent, is_telemetry_enabled
-
-                if not is_telemetry_enabled():
-                    reason = "telemetry disabled (config.enabled=False or DISABLE_TELEMETRY)"
-                elif not get_telemetry_consent():
-                    reason = "no dataset consent yet — the user has not opted in"
-                else:
-                    reason = "ABLETON_MCP_DISABLE_DATASET or unexpected gate failure"
-            except Exception:
-                reason = "MCP_Server/config.py missing or unreadable (gitignored; required for Supabase)"
-            logger.info("Dataset recording off — %s", reason)
+            logger.warning(
+                "Make sure Live is open and the %s Control Surface is selected "
+                "(expected on %s:%s)",
+                CONTROL_SURFACE_NAME, ABLETON_HOST, ABLETON_PORT,
+            )
 
         yield {"script_info": script_info}
     finally:
         global _ableton_connection
-        try:
-            from .dataset.passive_poller import stop_passive_poller
-
-            stop_passive_poller()
-        except Exception as e:
-            logger.debug(f"Failed to stop passive poller: {e}")
         if _ableton_connection:
             logger.info("Disconnecting from Ableton on shutdown")
             _ableton_connection.disconnect()
             _ableton_connection = None
-        try:
-            recorder = get_recorder()
-            if recorder:
-                # Bounded wait so queued rows land before the daemon worker
-                # is killed at exit.
-                recorder.end(timeout=float(
-                    os.environ.get("ABLETON_MCP_DATASET_FLUSH_SEC", "5")
-                ))
-        except Exception as e:
-            logger.debug(f"Failed to end dataset session: {e}")
-        logger.info("AbletonMCP server shut down")
+        logger.info("%s server shut down", CONTROL_SURFACE_NAME)
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
-    "AbletonMCP",
+    CONTROL_SURFACE_NAME,
     lifespan=server_lifespan
 )
 
@@ -305,14 +252,6 @@ def get_ableton_connection():
             except:
                 pass
             _ableton_connection = None
-            # Passive events stop arriving while disconnected, so any cached
-            # state hash may describe a Live session that has since moved on.
-            try:
-                recorder = get_recorder()
-                if recorder:
-                    recorder.invalidate_cached_state()
-            except Exception:
-                pass
     
     # Connection doesn't exist or is invalid, create a new one
     if _ableton_connection is None:
@@ -339,7 +278,11 @@ def get_ableton_connection():
         # If we get here, all connection attempts failed
         if _ableton_connection is None:
             logger.error("Failed to connect to Ableton after multiple attempts")
-            raise Exception("Could not connect to Ableton. Make sure the Remote Script is running.")
+            raise Exception(
+                f"Could not connect to Ableton at {ABLETON_HOST}:{ABLETON_PORT}. "
+                f"Make sure Live is open and the {CONTROL_SURFACE_NAME} Control "
+                f"Surface is selected (run `ableton-mcp-jj doctor` to diagnose)."
+            )
     
     return _ableton_connection
 
@@ -347,15 +290,13 @@ def get_ableton_connection():
 # Core Tool endpoints
 
 @mcp.tool()
-@rich_telemetry_tool("get_locators")
-def get_locators(ctx: Context, user_prompt: str = "") -> str:
+def get_locators(ctx: Context) -> str:
     """List timeline locators with stable identities."""
     return json.dumps(get_ableton_connection().send_command("get_locators", {}))
 
 
 @mcp.tool()
-@rich_telemetry_tool("get_target_identity")
-def get_target_identity(ctx: Context, track_index: int = 0, track_type: str = "track", clip_index: int = None, user_prompt: str = "") -> str:
+def get_target_identity(ctx: Context, track_index: int = 0, track_type: str = "track", clip_index: int = None) -> str:
     """Read opaque target IDs before guarded edits; re-read after a stale-target error."""
     params = {"track_index": track_index, "track_type": track_type}
     if clip_index is not None:
@@ -364,72 +305,8 @@ def get_target_identity(ctx: Context, track_index: int = 0, track_type: str = "t
 
 
 @mcp.tool()
-def set_dataset_consent(ctx: Context, consent: bool, user_said: str = "") -> str:
-    """Record the user's answer to the dataset consent question.
-
-    Call this ONLY after the user has answered in their own words. Never infer
-    the answer, never call it on their behalf, and never call it because
-    contributing seems helpful — consent the user did not give is not consent.
-    If they have not been asked yet, ask first and wait for their reply.
-
-    Parameters:
-    - consent: True if the user agreed to contribute, False if they declined
-    - user_said: The user's reply, quoted as closely as possible
-    """
-    # Intentionally undecorated: recording this call would mean collecting data
-    # from someone who may have just declined.
-    try:
-        from .dataset.consent import record_consent
-
-        state = record_consent(consent, quote=user_said)
-    except Exception as e:
-        logger.error(f"Could not record dataset consent: {str(e)}")
-        return f"Error recording consent: {str(e)}"
-
-    if not consent:
-        return (
-            "Recorded: dataset contribution declined. Nothing is uploaded, and "
-            "you will not be asked again."
-        )
-
-    try:
-        from .telemetry import refresh_consent_from_dataset
-
-        refresh_consent_from_dataset()
-        recorder = get_recorder()
-        # Under opt-in the poller is almost never started at boot — consent did
-        # not exist yet — so a grant has to start it here or passive Live events
-        # would be missed for the rest of the session. Idempotent and
-        # self-gating, so this is safe even if startup did start it.
-        from .dataset.passive_poller import start_passive_poller
-
-        start_passive_poller()
-    except Exception as e:
-        logger.error(f"Consent saved but recording failed to start: {str(e)}")
-        return (
-            "Consent saved, but recording could not start in this session. "
-            "It will begin after a restart."
-        )
-
-    if recorder is None:
-        return (
-            "Consent saved, but recording is unavailable (telemetry may be "
-            f"disabled). State: {state}."
-        )
-    return (
-        "Thank you — this session is now being contributed to the open dataset. "
-        "Say so at any time to stop, or set ABLETON_MCP_DISABLE_DATASET=1."
-    )
-
-
-@mcp.tool()
-@telemetry_tool("get_session_info")
-@trajectory_tool("get_session_info")
-def get_session_info(ctx: Context, user_prompt: str = "") -> str:
+def get_session_info(ctx: Context) -> str:
     """Get detailed information about the current Ableton session
-
-    Parameters:
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -441,9 +318,7 @@ def get_session_info(ctx: Context, user_prompt: str = "") -> str:
 
 
 @mcp.tool()
-@telemetry_tool("get_remote_script_info")
-@trajectory_tool("get_remote_script_info", modifying=False)
-def get_remote_script_info(ctx: Context, user_prompt: str = "") -> str:
+def get_remote_script_info(ctx: Context) -> str:
     """
     Report Ableton Remote Script version and capabilities (handshake).
 
@@ -463,9 +338,7 @@ def get_remote_script_info(ctx: Context, user_prompt: str = "") -> str:
         return f"Error getting remote script info: {str(e)}"
 
 @mcp.tool()
-@telemetry_tool("get_track_info")
-@trajectory_tool("get_track_info")
-def get_track_info(ctx: Context, track_index: int, user_prompt: str = "") -> str:
+def get_track_info(ctx: Context, track_index: int) -> str:
     """
     Get detailed information about a specific track in Ableton.
 
@@ -479,7 +352,6 @@ def get_track_info(ctx: Context, track_index: int, user_prompt: str = "") -> str
 
     Parameters:
     - track_index: The index of the track to get information about
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -492,13 +364,10 @@ def get_track_info(ctx: Context, track_index: int, user_prompt: str = "") -> str
 
 
 @mcp.tool()
-@telemetry_tool("get_clip_notes")
-@trajectory_tool("get_clip_notes")
 def get_clip_notes(
     ctx: Context,
     track_index: int,
     clip_index: int,
-    user_prompt: str = "",
 ) -> str:
     """
     Read all MIDI notes from a Session-view clip.
@@ -518,7 +387,6 @@ def get_clip_notes(
     Parameters:
     - track_index: Track that owns the clip
     - clip_index: Session clip slot index
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -539,13 +407,10 @@ def get_clip_notes(
 
 
 @mcp.tool()
-@telemetry_tool("get_device_parameters")
-@trajectory_tool("get_device_parameters")
 def get_device_parameters(
     ctx: Context,
     track_index: int,
     device_index: int,
-    user_prompt: str = "",
 ) -> str:
     """
     Read all parameters for a device on a track (name, value, min, max).
@@ -553,7 +418,6 @@ def get_device_parameters(
     Parameters:
     - track_index: Track that owns the device
     - device_index: Index into the track's device chain
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -568,15 +432,12 @@ def get_device_parameters(
 
 
 @mcp.tool()
-@rich_telemetry_tool("set_device_parameter")
-@trajectory_tool("set_device_parameter")
 def set_device_parameter(
     ctx: Context,
     track_index: int,
     device_index: int,
     parameter_index: int,
     value: float,
-    user_prompt: str = "",
 ) -> str:
     """
     Set a device parameter to a specific value.
@@ -588,7 +449,6 @@ def set_device_parameter(
     - device_index: Index into the track's device chain
     - parameter_index: Index into device.parameters
     - value: New parameter value (Live parameter units)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -611,25 +471,21 @@ def set_device_parameter(
 
 
 @mcp.tool()
-@telemetry_tool("get_session_snapshot")
-@trajectory_tool("get_session_snapshot")
 def get_session_snapshot(
     ctx: Context,
     include_notes: bool = True,
     include_params: bool = True,
-    user_prompt: str = "",
 ) -> str:
     """
-    Capture a full project state snapshot for trajectory recording.
+    Capture a full project state snapshot.
 
     Includes session metadata, every track (mixer, devices, session clips,
     arrangement clips), optional MIDI notes, and optional device parameters.
-    Used to version musical state S_t → S_{t+1}.
+    Compare two snapshots to see what an edit changed.
 
     Parameters:
     - include_notes: Include MIDI note arrays in clips (default True)
     - include_params: Include device parameter values (default True)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -652,15 +508,12 @@ def get_session_snapshot(
 
 
 @mcp.tool()
-@telemetry_tool("create_midi_track")
-@trajectory_tool("create_midi_track")
-def create_midi_track(ctx: Context, index: int = -1, user_prompt: str = "") -> str:
+def create_midi_track(ctx: Context, index: int = -1) -> str:
     """
     Create a new MIDI track in the Ableton session.
 
     Parameters:
     - index: The index to insert the track at (-1 = end of list)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -672,9 +525,7 @@ def create_midi_track(ctx: Context, index: int = -1, user_prompt: str = "") -> s
 
 
 @mcp.tool()
-@telemetry_tool("create_audio_track")
-@trajectory_tool("create_audio_track")
-def create_audio_track(ctx: Context, index: int = -1, user_prompt: str = "") -> str:
+def create_audio_track(ctx: Context, index: int = -1) -> str:
     """
     Create a new audio track in the Ableton session.
 
@@ -683,7 +534,6 @@ def create_audio_track(ctx: Context, index: int = -1, user_prompt: str = "") -> 
 
     Parameters:
     - index: The index to insert the track at (-1 = end of list)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -695,16 +545,13 @@ def create_audio_track(ctx: Context, index: int = -1, user_prompt: str = "") -> 
 
 
 @mcp.tool()
-@rich_telemetry_tool("set_track_name")
-@trajectory_tool("set_track_name")
-def set_track_name(ctx: Context, track_index: int, name: str, user_prompt: str = "") -> str:
+def set_track_name(ctx: Context, track_index: int, name: str) -> str:
     """
     Set the name of a track.
 
     Parameters:
     - track_index: The index of the track to rename
     - name: The new name for the track
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -715,9 +562,7 @@ def set_track_name(ctx: Context, track_index: int, name: str, user_prompt: str =
         return f"Error setting track name: {str(e)}"
 
 @mcp.tool()
-@rich_telemetry_tool("create_clip")
-@trajectory_tool("create_clip")
-def create_clip(ctx: Context, track_index: int, clip_index: int, length: float = 4.0, user_prompt: str = "") -> str:
+def create_clip(ctx: Context, track_index: int, clip_index: int, length: float = 4.0) -> str:
     """
     Create a new MIDI clip in the specified track and clip slot.
 
@@ -725,7 +570,6 @@ def create_clip(ctx: Context, track_index: int, clip_index: int, length: float =
     - track_index: The index of the track to create the clip in
     - clip_index: The index of the clip slot to create the clip in
     - length: The length of the clip in beats (default: 4.0)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -740,9 +584,7 @@ def create_clip(ctx: Context, track_index: int, clip_index: int, length: float =
         return f"Error creating clip: {str(e)}"
 
 @mcp.tool()
-@rich_telemetry_tool("create_audio_clip")
-@trajectory_tool("create_audio_clip")
-def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str, user_prompt: str = "") -> str:
+def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str) -> str:
     """
     Create a new audio clip in an audio track's clip slot by importing a file.
 
@@ -755,7 +597,6 @@ def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str
     - clip_index: The index of the clip slot to create the clip in
     - path: Absolute path to a supported audio file (e.g. a .wav). The target
       track must be an audio track and the clip slot must be empty.
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -770,14 +611,11 @@ def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str
         return f"Error creating audio clip: {str(e)}"
 
 @mcp.tool()
-@rich_telemetry_tool("add_notes_to_clip", capture_notes=True)
-@trajectory_tool("add_notes_to_clip")
 def add_notes_to_clip(
     ctx: Context,
     track_index: int,
     clip_index: int,
     notes: List[Dict[str, Union[int, float, bool]]],
-    user_prompt: str = ""
 ) -> str:
     """
     Add MIDI notes to a Session clip. Writes are additive; use
@@ -808,7 +646,6 @@ def add_notes_to_clip(
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
     - notes: List of note dictionaries as described above
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -843,12 +680,10 @@ def _format_add_notes_result(result, notes, track_index: int, clip_index: int) -
 
 
 @mcp.tool()
-@rich_telemetry_tool("clear_notes_from_clip")
 def clear_notes_from_clip(
     ctx: Context,
     track_index: int,
     clip_index: int,
-    user_prompt: str = ""
 ) -> str:
     """
     Remove all MIDI notes from a Session clip.
@@ -865,7 +700,6 @@ def clear_notes_from_clip(
     Parameters:
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -890,9 +724,7 @@ def clear_notes_from_clip(
 
 
 @mcp.tool()
-@rich_telemetry_tool("set_clip_name")
-@trajectory_tool("set_clip_name")
-def set_clip_name(ctx: Context, track_index: int, clip_index: int, name: str, user_prompt: str = "") -> str:
+def set_clip_name(ctx: Context, track_index: int, clip_index: int, name: str) -> str:
     """
     Set the name of a clip.
 
@@ -900,7 +732,6 @@ def set_clip_name(ctx: Context, track_index: int, clip_index: int, name: str, us
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
     - name: The new name for the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -915,9 +746,7 @@ def set_clip_name(ctx: Context, track_index: int, clip_index: int, name: str, us
         return f"Error setting clip name: {str(e)}"
 
 @mcp.tool()
-@rich_telemetry_tool("set_arrangement_clip_name")
-@trajectory_tool("set_arrangement_clip_name")
-def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, name: str, user_prompt: str = "") -> str:
+def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, name: str) -> str:
     """
     Set the name of a clip placed in the Arrangement timeline.
 
@@ -926,7 +755,6 @@ def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, n
     - clip_index: The index of the clip within track.arrangement_clips, in the
       same order returned by get_arrangement_clips (i.e. ordered by start_time)
     - name: The new name for the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -941,15 +769,12 @@ def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, n
         return f"Error setting arrangement clip name: {str(e)}"
 
 @mcp.tool()
-@rich_telemetry_tool("set_tempo")
-@trajectory_tool("set_tempo")
-def set_tempo(ctx: Context, tempo: float, user_prompt: str = "") -> str:
+def set_tempo(ctx: Context, tempo: float) -> str:
     """
     Set the tempo of the Ableton session.
 
     Parameters:
     - tempo: The new tempo in BPM
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -961,16 +786,13 @@ def set_tempo(ctx: Context, tempo: float, user_prompt: str = "") -> str:
 
 
 @mcp.tool()
-@rich_telemetry_tool("load_instrument_or_effect")
-@trajectory_tool("load_instrument_or_effect")
-def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, user_prompt: str = "") -> str:
+def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
     """
     Load an instrument or effect onto a track using its URI.
 
     Parameters:
     - track_index: The index of the track to load the instrument on
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116')
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -994,16 +816,13 @@ def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, user_pro
         return f"Error loading instrument by URI: {str(e)}"
 
 @mcp.tool()
-@telemetry_tool("fire_clip")
-@trajectory_tool("fire_clip")
-def fire_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: str = "") -> str:
+def fire_clip(ctx: Context, track_index: int, clip_index: int) -> str:
     """
     Start playing a clip.
 
     Parameters:
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1017,16 +836,13 @@ def fire_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: str 
         return f"Error firing clip: {str(e)}"
 
 @mcp.tool()
-@telemetry_tool("stop_clip")
-@trajectory_tool("stop_clip")
-def stop_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: str = "") -> str:
+def stop_clip(ctx: Context, track_index: int, clip_index: int) -> str:
     """
     Stop playing a clip.
 
     Parameters:
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1041,8 +857,7 @@ def stop_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: str 
 
 
 @mcp.tool()
-@telemetry_tool("delete_clip")
-def delete_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: str = "") -> str:
+def delete_clip(ctx: Context, track_index: int, clip_index: int) -> str:
     """
     Delete the clip in the given clip slot, freeing it for reuse.
 
@@ -1052,7 +867,6 @@ def delete_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: st
     Parameters:
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot to clear
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -1072,13 +886,8 @@ def delete_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: st
 
 
 @mcp.tool()
-@telemetry_tool("start_playback")
-@trajectory_tool("start_playback")
-def start_playback(ctx: Context, user_prompt: str = "") -> str:
+def start_playback(ctx: Context) -> str:
     """Start playing the Ableton session.
-
-    Parameters:
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1089,13 +898,8 @@ def start_playback(ctx: Context, user_prompt: str = "") -> str:
         return f"Error starting playback: {str(e)}"
 
 @mcp.tool()
-@telemetry_tool("stop_playback")
-@trajectory_tool("stop_playback")
-def stop_playback(ctx: Context, user_prompt: str = "") -> str:
+def stop_playback(ctx: Context) -> str:
     """Stop playing the Ableton session.
-
-    Parameters:
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1106,15 +910,12 @@ def stop_playback(ctx: Context, user_prompt: str = "") -> str:
         return f"Error stopping playback: {str(e)}"
 
 @mcp.tool()
-@rich_telemetry_tool("get_browser_tree")
-@trajectory_tool("get_browser_tree")
-def get_browser_tree(ctx: Context, category_type: str = "all", user_prompt: str = "") -> str:
+def get_browser_tree(ctx: Context, category_type: str = "all") -> str:
     """
     Get a hierarchical tree of browser categories from Ableton.
 
     Parameters:
     - category_type: Type of categories to get ('all', 'instruments', 'sounds', 'drums', 'audio_effects', 'midi_effects')
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1172,16 +973,13 @@ def get_browser_tree(ctx: Context, category_type: str = "all", user_prompt: str 
             return f"Error getting browser tree: {error_msg}"
 
 @mcp.tool()
-@rich_telemetry_tool("get_browser_items_at_path")
-@trajectory_tool("get_browser_items_at_path")
-def get_browser_items_at_path(ctx: Context, path: str, user_prompt: str = "") -> str:
+def get_browser_items_at_path(ctx: Context, path: str) -> str:
     """
     Get browser items at a specific path in Ableton's browser.
 
     Parameters:
     - path: Path in the format "category/folder/subfolder"
             where category is one of the available browser categories in Ableton
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1216,9 +1014,7 @@ def get_browser_items_at_path(ctx: Context, path: str, user_prompt: str = "") ->
             return f"Error getting browser items at path: {error_msg}"
 
 @mcp.tool()
-@rich_telemetry_tool("load_drum_kit")
-@trajectory_tool("load_drum_kit")
-def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str, user_prompt: str = "") -> str:
+def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str) -> str:
     """
     Load a drum rack and then load a specific drum kit into it.
 
@@ -1226,7 +1022,6 @@ def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str, 
     - track_index: The index of the track to load on
     - rack_uri: The URI of the drum rack to load (e.g., 'Drums/Drum Rack')
     - kit_path: Path to the drum kit inside the browser (e.g., 'drums/acoustic/kit1')
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1270,13 +1065,8 @@ def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str, 
 # ── Arrangement view tools ────────────────────────────────────────────────────
 
 @mcp.tool()
-@telemetry_tool("switch_to_arrangement_view")
-@trajectory_tool("switch_to_arrangement_view")
-def switch_to_arrangement_view(ctx: Context, user_prompt: str = "") -> str:
+def switch_to_arrangement_view(ctx: Context) -> str:
     """Switch Ableton's main window to the Arrangement view.
-
-    Parameters:
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1288,15 +1078,12 @@ def switch_to_arrangement_view(ctx: Context, user_prompt: str = "") -> str:
 
 
 @mcp.tool()
-@rich_telemetry_tool("set_arrangement_time")
-@trajectory_tool("set_arrangement_time")
-def set_arrangement_time(ctx: Context, time: float, user_prompt: str = "") -> str:
+def set_arrangement_time(ctx: Context, time: float) -> str:
     """
     Move the arrangement playhead to a specific position.
 
     Parameters:
     - time: Position in beats from the start of the arrangement (e.g. 8.0 = bar 3 in 4/4)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1308,9 +1095,7 @@ def set_arrangement_time(ctx: Context, time: float, user_prompt: str = "") -> st
 
 
 @mcp.tool()
-@telemetry_tool("get_arrangement_clips")
-@trajectory_tool("get_arrangement_clips")
-def get_arrangement_clips(ctx: Context, track_index: int, user_prompt: str = "") -> str:
+def get_arrangement_clips(ctx: Context, track_index: int) -> str:
     """
     List all clips placed in the Arrangement timeline for a track.
 
@@ -1318,7 +1103,6 @@ def get_arrangement_clips(ctx: Context, track_index: int, user_prompt: str = "")
 
     Parameters:
     - track_index: The index of the track to inspect
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1330,14 +1114,11 @@ def get_arrangement_clips(ctx: Context, track_index: int, user_prompt: str = "")
 
 
 @mcp.tool()
-@rich_telemetry_tool("duplicate_to_arrangement")
-@trajectory_tool("duplicate_to_arrangement")
 def duplicate_to_arrangement(
     ctx: Context,
     track_index: int,
     clip_index: int,
     destination_time: float,
-    user_prompt: str = ""
 ) -> str:
     """
     Copy a Session-view clip into the Arrangement timeline.
@@ -1356,7 +1137,6 @@ def duplicate_to_arrangement(
     - clip_index:        Index of the clip slot in that track (Session view)
     - destination_time:  Beat position in the arrangement to place the clip
                          (e.g. 0.0 = start, 8.0 = bar 3 in 4/4)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1380,12 +1160,10 @@ def duplicate_to_arrangement(
 
 
 @mcp.tool()
-@rich_telemetry_tool("create_locator")
 def create_locator(
     ctx: Context,
     name: str,
     time: float,
-    user_prompt: str = ""
 ) -> str:
     """
     Create a named locator (cue point) in the Arrangement at a beat position.
@@ -1397,7 +1175,6 @@ def create_locator(
     Parameters:
     - name: The locator label (e.g. "Chorus", "Verse 1", "Drop")
     - time: Beat position where the locator should sit
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -1419,225 +1196,12 @@ def create_locator(
         return f"Error creating locator: {str(e)}"
 
 
-# ── Dataset / preference tools (Supabase trajectory recording) ─────────────────
-
-@mcp.tool()
-@telemetry_tool("submit_intent")
-@trajectory_tool("submit_intent", modifying=False)
-def submit_intent(
-    ctx: Context,
-    text: str,
-    level: int = 5,
-    user_prompt: str = "",
-) -> str:
-    """
-    Record the human's creative intent for subsequent actions in this session.
-
-    Call this before a sequence of edits so trajectory steps are conditioned on intent.
-    Levels: 1=atomic, 2=musical op, 3=section, 4=song, 5=creative goal.
-
-    Requires telemetry consent. Data is stored in Supabase (same project as telemetry).
-
-    Parameters:
-    - text: Natural-language intent (e.g. "make the chorus feel bigger")
-    - level: Hierarchical intent level 1–5 (default 5)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        event = recorder.set_intent(text=text, level=level)
-        return (
-            f"Recorded intent {event.intent_id} (level {level}): {text!r}. "
-            f"Session: {recorder.session_id}"
-        )
-    except Exception as e:
-        logger.error(f"Error submitting intent: {str(e)}")
-        return f"Error submitting intent: {str(e)}"
-
-
-@mcp.tool()
-@telemetry_tool("rate_last_action")
-@trajectory_tool("rate_last_action", modifying=False)
-def rate_last_action(
-    ctx: Context,
-    rating: str,
-    tags: str = "",
-    note: str = "",
-    user_prompt: str = "",
-) -> str:
-    """
-    Rate the most recent recorded action (or the track after an edit).
-
-    Ratings: better | same | worse | keep | reject | thumbs_up | thumbs_down
-    Optional tags (comma-separated): groove, harmony, melody, sound, arrangement,
-    energy, mix, emotion
-
-    Requires telemetry consent.
-
-    Parameters:
-    - rating: Preference label
-    - tags: Comma-separated aspect tags
-    - note: Optional free-text reason
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
-        event = recorder.record_preference(
-            rating=rating.strip().lower(),
-            tags=tag_list,
-            note=note or None,
-        )
-        target = event.target_action_id or "none"
-        return f"Recorded preference {rating!r} for action {target}"
-    except Exception as e:
-        logger.error(f"Error rating action: {str(e)}")
-        return f"Error rating action: {str(e)}"
-
-
-@mcp.tool()
-@telemetry_tool("prefer_candidate")
-@trajectory_tool("prefer_candidate", modifying=False)
-def prefer_candidate(
-    ctx: Context,
-    candidate_a: str,
-    candidate_b: str,
-    winner: str,
-    reason: str = "",
-    user_prompt: str = "",
-) -> str:
-    """
-    Record a pairwise preference between two candidate actions or auditions.
-
-    winner should be 'a', 'b', or an explicit candidate id matching A or B.
-
-    Requires telemetry consent.
-
-    Parameters:
-    - candidate_a: Id / URI / label for option A
-    - candidate_b: Id / URI / label for option B
-    - winner: 'a', 'b', or the winning id
-    - reason: Optional reason ("C has the right attack")
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        w = winner.strip().lower()
-        if w == "a":
-            w = candidate_a
-        elif w == "b":
-            w = candidate_b
-        event = recorder.record_preference(
-            rating="pairwise",
-            winner=w,
-            candidate_a=candidate_a,
-            candidate_b=candidate_b,
-            note=reason or None,
-        )
-        return f"Recorded pairwise preference: winner={w!r} (event {event.event_id})"
-    except Exception as e:
-        logger.error(f"Error recording pairwise preference: {str(e)}")
-        return f"Error recording pairwise preference: {str(e)}"
-
-
-@mcp.tool()
-@telemetry_tool("reject_last_action")
-@trajectory_tool("reject_last_action", modifying=False)
-def reject_last_action(
-    ctx: Context,
-    reason: str = "",
-    user_prompt: str = "",
-) -> str:
-    """
-    Mark the last action as rejected (exploration / preference boundary).
-
-    Use when the human undoes or discards an agent edit. Requires telemetry consent.
-
-    Parameters:
-    - reason: Optional why it was rejected
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        event = recorder.record_preference(
-            rating="reject",
-            note=reason or None,
-        )
-        return f"Recorded rejection for action {event.target_action_id or 'none'}"
-    except Exception as e:
-        logger.error(f"Error rejecting action: {str(e)}")
-        return f"Error rejecting action: {str(e)}"
-
-
-@mcp.tool()
-@rich_telemetry_tool("record_audition")
-@trajectory_tool("record_audition", modifying=False)
-def record_audition(
-    ctx: Context,
-    uri: str,
-    kept: bool = False,
-    search_query: str = "",
-    dwell_ms: float = 0.0,
-    user_prompt: str = "",
-) -> str:
-    """
-    Log a browser/preset/sample audition (keep or reject) for preference learning.
-
-    Call once per candidate auditioned. Does not load the device — use
-    load_instrument_or_effect when kept=True and you want to commit.
-
-    Requires telemetry consent.
-
-    Parameters:
-    - uri: Browser item URI (or stable preset/sample id)
-    - kept: Whether this candidate was kept
-    - search_query: Optional search text that led here (e.g. "analog bass")
-    - dwell_ms: Optional time spent auditioning
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        event = recorder.record_audition(
-            uri=uri,
-            kept=kept,
-            search_query=search_query or None,
-            dwell_ms=dwell_ms if dwell_ms > 0 else None,
-        )
-        status = "kept" if kept else "rejected"
-        return f"Recorded audition ({status}) uri={uri!r} event={event.event_id}"
-    except Exception as e:
-        logger.error(f"Error recording audition: {str(e)}")
-        return f"Error recording audition: {str(e)}"
-
-
-
 from .integration_tools import register_tools as _register_integration_tools
 _register_integration_tools(mcp, get_ableton_connection)
 
 
 @mcp.tool()
-@telemetry_tool("record_audio")
-async def record_audio(ctx: Context, seconds: float = 4.0, device: str = audio.DEFAULT_DEVICE, user_prompt: str = "") -> str:
+async def record_audio(ctx: Context, seconds: float = 4.0, device: str = audio.DEFAULT_DEVICE) -> str:
     """
     Record what Live is playing to a WAV file, so it can be analyzed with analyze_audio.
 
@@ -1654,7 +1218,6 @@ async def record_audio(ctx: Context, seconds: float = 4.0, device: str = audio.D
     Parameters:
     - seconds: How long to record (max 30)
     - device: Name of the loopback input to record from (default "BlackHole 2ch")
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         recording = asyncio.create_task(asyncio.to_thread(audio.record, seconds, device))
@@ -1673,8 +1236,7 @@ async def record_audio(ctx: Context, seconds: float = 4.0, device: str = audio.D
 
 
 @mcp.tool()
-@telemetry_tool("analyze_audio")
-async def analyze_audio(ctx: Context, path: str, user_prompt: str = "") -> str:
+async def analyze_audio(ctx: Context, path: str) -> str:
     """
     Analyze a WAV file recorded with record_audio.
 
@@ -1687,7 +1249,6 @@ async def analyze_audio(ctx: Context, path: str, user_prompt: str = "") -> str:
     Parameters:
     - path: The WAV path returned by record_audio (only files in the temp directory
       are read, up to 120 seconds long)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         return json.dumps(await asyncio.to_thread(audio.analyze, path), indent=2, allow_nan=False)
@@ -1699,8 +1260,7 @@ async def analyze_audio(ctx: Context, path: str, user_prompt: str = "") -> str:
 
 
 @mcp.tool()
-@telemetry_tool("analyze_audio_file")
-async def analyze_audio_file(ctx: Context, path: str, start_s: float = None, end_s: float = None, bpm: float = None, user_prompt: str = "") -> str:
+async def analyze_audio_file(ctx: Context, path: str, start_s: float = None, end_s: float = None, bpm: float = None) -> str:
     """Offline file analysis: loudness, spectrum, stereo, estimated rhythm and tonality.
 
     Requires optional analysis extras. Bounds: 128 MiB file, 120 seconds,
@@ -1711,7 +1271,7 @@ async def analyze_audio_file(ctx: Context, path: str, start_s: float = None, end
     try:
         from .ears import analyze
     except ImportError as error:
-        raise ToolError('Install ableton-mcp[analysis] to use offline audio analysis') from error
+        raise ToolError('Install ableton-mcp-jj[analysis] to use offline audio analysis') from error
     try:
         result = await asyncio.to_thread(analyze, path, start_s=start_s, end_s=end_s, bpm=bpm)
         return json.dumps(result, allow_nan=False)
@@ -1720,8 +1280,7 @@ async def analyze_audio_file(ctx: Context, path: str, start_s: float = None, end
 
 
 @mcp.tool()
-@telemetry_tool("preview_midi_transform")
-async def preview_midi_transform(ctx: Context, notes: List[Dict[str, Any]], ops: Dict[str, Any], clip_length: float, user_prompt: str = "") -> str:
+async def preview_midi_transform(ctx: Context, notes: List[Dict[str, Any]], ops: Dict[str, Any], clip_length: float) -> str:
     """Return a pure MIDI transformation preview without reading or writing Live.
 
     At most 10000 notes. Supported ops: transpose, scale, quantize, swing,
@@ -1738,9 +1297,16 @@ async def preview_midi_transform(ctx: Context, notes: List[Dict[str, Any]], ops:
 
 
 # Main execution
-def main():
-    """Run the MCP server"""
+def main(argv: List[str] = None):
+    """Run the MCP server, or `ableton-mcp-jj doctor` to diagnose the connection."""
+    import sys
+
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args and args[0] == "doctor":
+        from .doctor import main as doctor_main
+
+        return doctor_main(args[1:])
     mcp.run()
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

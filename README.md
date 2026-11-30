@@ -14,11 +14,23 @@ Prompt-assisted music production, end-to-end track creation, and Live session an
 
 </div>
 
+> **Fork `ableton-mcp-jj`.** Private fork of ahujasid/ableton-mcp 1.5.0 that runs
+> **next to** the stock AbletonMCP Remote Script instead of replacing it:
+>
+> - Control Surface / Remote Script folder: **`AbletonMCP_JJ`** (the stock one stays `AbletonMCP`).
+> - Port: **9878** (the stock one uses 9877). Override it with a `port.txt` file holding just the
+>   number next to the installed `__init__.py`, and set `ABLETON_PORT` to the same value for the server.
+> - Commands: `ableton-mcp-jj` (server), `ableton-mcp-jj-install` (Remote Script installer) and
+>   `ableton-mcp-jj doctor` (connection check, prints JSON).
+> - No telemetry and no dataset collection.
+>
+> The package is not on PyPI: run it from a clone with `uv run --directory <repo> ...`.
+
 ---
 
 ## Quickstart
 
-Three steps: install `uv`, point your MCP client at the server, install the Ableton Remote Script.
+Three steps: install `uv`, point your MCP client at the server (run from your clone of this repo), install the Ableton Remote Script.
 
 **1. Install uv**
 
@@ -39,10 +51,10 @@ Otherwise, install from [uv's official website](https://docs.astral.sh/uv/gettin
 ```json
 {
     "mcpServers": {
-        "AbletonMCP": {
-            "command": "uvx",
+        "AbletonMCP-dev": {
+            "command": "uv",
             "args": [
-                "ableton-mcp"
+                "run", "--directory", "C:\\path\\to\\ableton-mcp", "ableton-mcp-jj"
             ]
         }
     }
@@ -56,7 +68,7 @@ Otherwise, install from [uv's official website](https://docs.astral.sh/uv/gettin
 Paste this as a command:
 
 ```
-uvx ableton-mcp
+uv run --directory /path/to/ableton-mcp ableton-mcp-jj
 ```
 </details>
 
@@ -65,16 +77,18 @@ uvx ableton-mcp
 **3. Install the Ableton Remote Script**
 
 ```bash
-uvx --from ableton-mcp ableton-mcp-install-script
-uvx --from ableton-mcp ableton-mcp-install-script --list-targets   # preview target folders first
+uv run --directory /path/to/ableton-mcp ableton-mcp-jj-install --list-targets   # preview target folders first
+uv run --directory /path/to/ableton-mcp ableton-mcp-jj-install --dry-run        # show what would change
+uv run --directory /path/to/ableton-mcp ableton-mcp-jj-install
 ```
 
 **4. Connect**
 
 1. Launch Ableton Live
 2. Go to **Settings/Preferences → Link, Tempo & MIDI**
-3. In the **Control Surface** dropdown, select **AbletonMCP**
+3. In a **free** **Control Surface** slot, select **AbletonMCP_JJ** (leave AbletonMCP in its own slot)
 4. Set **Input** and **Output** to **None**
+5. Check it with `uv run --directory /path/to/ableton-mcp ableton-mcp-jj doctor`
 
 That's it — ask Claude to build something.
 
@@ -98,7 +112,6 @@ That's it — ask Claude to build something.
 - [Troubleshooting](#troubleshooting)
 - [Technical Details](#technical-details)
 - [Limitations & Security Considerations](#limitations--security-considerations)
-- [Telemetry](#telemetry)
 - [Join the Community](#join-the-community)
 - [Contributing](#contributing)
 - [Disclaimer](#disclaimer)
@@ -115,7 +128,6 @@ That's it — ask Claude to build something.
 | **Clip creation** | Create and edit MIDI clips with notes |
 | **Arrangement view composition** | Build full songs autonomously in Arrangement View, including sections like intro, buildup, drop, breakdown, and outro |
 | **Session control** | Start and stop playback, fire clips, and control transport across Session View and Arrangement View |
-| **Anonymous telemetry** | Usage tracking to help improve the tool (can be disabled) |
 
 ## Components
 
@@ -153,10 +165,10 @@ Go to **Claude → Settings → Developer → Edit Config → `claude_desktop_co
 ```json
 {
     "mcpServers": {
-        "AbletonMCP": {
-            "command": "uvx",
+        "AbletonMCP-dev": {
+            "command": "uv",
             "args": [
-                "ableton-mcp"
+                "run", "--directory", "C:\\path\\to\\ableton-mcp", "ableton-mcp-jj"
             ]
         }
     }
@@ -165,10 +177,10 @@ Go to **Claude → Settings → Developer → Edit Config → `claude_desktop_co
 
 ### Cursor Integration
 
-Run ableton-mcp without installing it permanently through uvx. Go to **Cursor Settings → MCP** and paste this as a command:
+Run the server from your clone of this repo. Go to **Cursor Settings → MCP** and paste this as a command:
 
 ```
-uvx ableton-mcp
+uv run --directory /path/to/ableton-mcp ableton-mcp-jj
 ```
 
 > **Warning:** Only run one instance of the MCP server (either on Cursor or Claude Desktop), not both.
@@ -178,8 +190,10 @@ uvx ableton-mcp
 In the terminal, run:
 
 ```
-claude mcp add AbletonMCP uvx ableton-mcp
+claude mcp add AbletonMCP-dev -- uv run --directory /path/to/ableton-mcp ableton-mcp-jj
 ```
+
+Use a name other than `AbletonMCP` if the stock server is already registered under it.
 
 ### Installing the Ableton Remote Script
 
@@ -188,39 +202,41 @@ claude mcp add AbletonMCP uvx ableton-mcp
 Install the Remote Script with:
 
 ```bash
-uvx --from ableton-mcp ableton-mcp-install-script
-uvx --from ableton-mcp ableton-mcp-install-script --list-targets   # preview target folders first
+uv run --directory /path/to/ableton-mcp ableton-mcp-jj-install --list-targets   # preview target folders first
+uv run --directory /path/to/ableton-mcp ableton-mcp-jj-install --dry-run        # show what would change
+uv run --directory /path/to/ableton-mcp ableton-mcp-jj-install
 ```
 
-> If you installed the package with `pip` or `pipx`, the command is on your PATH directly — just run `ableton-mcp-install-script`.
+> If you installed the package with `pip` or `pipx`, the command is on your PATH directly — just run `ableton-mcp-jj-install`.
 
-This copies the matching Remote Script into your Ableton **User Library**'s `Remote Scripts` folder — the location Live (10.1.13+) scans for third-party control surface scripts. The installer reads the User Library location from Live's `Library.cfg`, falling back to the default (`~/Music/Ableton/User Library` on macOS, `Documents\Ableton\User Library` on Windows). If a different version of the script is already there, the existing file is backed up to `__init__.py.bak` before being replaced.
+This copies the matching Remote Script into `Remote Scripts\AbletonMCP_JJ` inside your Ableton **User Library** — the location Live (10.1.13+) scans for third-party control surface scripts. The installer reads the User Library location from Live's `Library.cfg`, falling back to the default (`~/Music/Ableton/User Library` on macOS, `Documents\Ableton\User Library` on Windows). If a different version of the script is already there, the existing file is first copied to `__init__.py.bak-YYYYMMDD-HHMMSS`. The installer refuses to write into any folder named `AbletonMCP` (the stock script's folder), and never creates or changes `port.txt`.
 
 If your User Library lives somewhere non-standard and isn't detected, point the installer at it directly:
 
 ```bash
-uvx --from ableton-mcp ableton-mcp-install-script --target "/path/to/User Library/Remote Scripts"
+uv run --directory /path/to/ableton-mcp ableton-mcp-jj-install --target "/path/to/User Library/Remote Scripts"
 ```
 
 > The legacy `Preferences/User Remote Scripts` folder (used for instant-mapping configs, not Python control surfaces) is no longer targeted by default; pass `--legacy` if you need it for an old Live version.
 
-Then **restart Ableton** (or re-select the AbletonMCP control surface) so Live loads it. Re-run the command after upgrading the package — the server logs a warning when the loaded script version doesn't match what it expects.
+Then **restart Ableton** (or re-select the AbletonMCP_JJ control surface) so Live loads it. Re-run the command after upgrading the package — the server logs a warning when the loaded script version doesn't match what it expects.
 
 > **Note:** The server does **not** install the script on startup. Writing into Ableton's preferences directory is an explicit action, not a side effect of launching a server.
 
 **First-time Ableton setup:**
 
-1. Run `uvx --from ableton-mcp ableton-mcp-install-script`
+1. Run `uv run --directory /path/to/ableton-mcp ableton-mcp-jj-install`
 2. Launch Ableton Live
 3. Go to **Settings/Preferences → Link, Tempo & MIDI**
-4. In the **Control Surface** dropdown, select **AbletonMCP**
+4. In a free **Control Surface** slot, select **AbletonMCP_JJ**
 5. Set **Input** and **Output** to **None**
+6. Run `uv run --directory /path/to/ableton-mcp ableton-mcp-jj doctor`: it prints `"ok": true` when port, handshake, script name and version all match
 
 <details>
 <summary><b>Manual fallback locations (User Library → Remote Scripts)</b></summary>
 
-- **macOS:** `~/Music/Ableton/User Library/Remote Scripts/AbletonMCP/`
-- **Windows:** `C:\Users\[Username]\Documents\Ableton\User Library\Remote Scripts\AbletonMCP\`
+- **macOS:** `~/Music/Ableton/User Library/Remote Scripts/AbletonMCP_JJ/`
+- **Windows:** `C:\Users\[Username]\Documents\Ableton\User Library\Remote Scripts\AbletonMCP_JJ\`
 
 If you've moved your User Library, use its actual location (shown in Live under **Preferences → Library → Location of User Library**), and create the `Remote Scripts` folder inside it if it doesn't exist yet.
 </details>
@@ -280,7 +296,7 @@ Here are some examples of what you can ask Claude to do:
 
 | Problem | Fix |
 |---|---|
-| **Connection issues** | Make sure the Ableton Remote Script is loaded, and the MCP server is configured on Claude |
+| **Connection issues** | Run `ableton-mcp-jj doctor`. It checks the port (9878 by default), the handshake, the script name (`AbletonMCP_JJ`) and its version, and prints hints |
 | **Timeout errors** | Try simplifying your requests or breaking them into smaller steps |
 | **Have you tried turning it off and on again?** | If you're still having connection errors, try restarting both Claude and Ableton Live |
 
@@ -298,59 +314,6 @@ The system uses a simple JSON-based protocol over TCP sockets:
 - Creating complex musical arrangements might need to be broken down into smaller steps
 - The tool is designed to work with Ableton's default devices and browser items
 - Always save your work before extensive experimentation
-
----
-
-## Telemetry
-
-There are two tiers, and they have different defaults.
-
-**Anonymous telemetry — on by default.** A random install ID, a per-run session ID, which tools ran, whether they succeeded, and how long they took. This is what counts active users and catches broken tools. It contains none of your content: no prompts, no MIDI, no track or clip names, no device settings.
-
-**Dataset recording — off by default, opt-in.** Everything with your work in it: prompts, MIDI notes, track and clip names, and device settings, which may be published as part of an open dataset used to train music-production models. Nothing here is collected unless you explicitly turn it on.
-
-To see exactly what data each tier collects, see the [Terms & Data Use](TERMS.md).
-
-### Opting in to dataset recording
-
-Either set the environment variable before starting the server:
-
-```bash
-export ABLETON_MCP_ENABLE_DATASET=true
-```
-
-…or answer the question when your client asks it. On your first tool call you're asked once — as a dialog if your client supports MCP elicitation, otherwise as a message in the chat — and answering yes turns it on from that point. Your answer is stored in `~/.ableton-mcp/consent.json`. Declining, or never answering, records nothing. If you dismiss the dialog without choosing, that isn't treated as an answer and you may be asked again in a later session.
-
-### Opting out of anonymous telemetry
-
-Set one of these before starting the MCP server:
-
-```bash
-export ABLETON_MCP_DISABLE_TELEMETRY=true
-```
-
-Or use any of these alternatives:
-
-- `DISABLE_TELEMETRY=true`
-- `MCP_DISABLE_TELEMETRY=true`
-
-This also disables dataset recording. `ABLETON_MCP_DISABLE_DATASET=true` turns off dataset recording only, and overrides any stored grant.
-
-For Claude Desktop, add the environment variable to your config:
-
-```json
-{
-    "mcpServers": {
-        "AbletonMCP": {
-            "command": "uvx",
-            "args": ["ableton-mcp"],
-            "env": {
-                "ABLETON_MCP_DISABLE_TELEMETRY": "true"
-            }
-        }
-    }
-}
-```
 
 ---
 
@@ -378,12 +341,12 @@ Session metadata includes `root_note`, `scale_name`, and project `name`. Missing
 
 ### Optional audio capture and analysis
 
-Install `ableton-mcp[audio]` for NumPy-based WAV analysis. Core startup does not require scientific libraries. Capture currently supports macOS avfoundation only and requires ffmpeg plus an explicitly configured loopback input such as BlackHole 2ch. Route Live's output to the loopback device using Audio MIDI Setup; capture does not start playback or change routing. Windows/Linux capture is unsupported.
+Install `ableton-mcp-jj[audio]` for NumPy-based WAV analysis. Core startup does not require scientific libraries. Capture currently supports macOS avfoundation only and requires ffmpeg plus an explicitly configured loopback input such as BlackHole 2ch. Route Live's output to the loopback device using Audio MIDI Setup; capture does not start playback or change routing. Windows/Linux capture is unsupported.
 
 `record_audio` records at most 30 seconds. Analysis accepts temporary 16-bit WAVs up to 120 seconds, 8 channels and 4 million samples, whichever limit is reached first. Recording and analysis run off the event loop. Failed/cancelled captures clean their owned temporary output; successful recordings last until analysis or server shutdown. Existing output paths are never overwritten. Real capture support remains unverified until tested with the user's configured loopback device.
 
 ### Offline analysis and MIDI previews
 
-Install `ableton-mcp[analysis]` to enable `analyze_audio_file` (NumPy, SciPy and soundfile). It reads an existing file without rendering or changing Live. Limits are 128 MiB per file, 120 seconds per selected segment, 6 million decoded samples and 8 channels. Loudness/spectrum measurements are reported separately from heuristic tempo, tonality and mix advice.
+Install `ableton-mcp-jj[analysis]` to enable `analyze_audio_file` (NumPy, SciPy and soundfile). It reads an existing file without rendering or changing Live. Limits are 128 MiB per file, 120 seconds per selected segment, 6 million decoded samples and 8 channels. Loudness/spectrum measurements are reported separately from heuristic tempo, tonality and mix advice.
 
 `preview_midi_transform` needs no scientific extras and never accesses Live. It returns transformed copies of at most 10000 supplied notes, preserving extended metadata/IDs. Supported operations are transpose, scale, quantize, swing, offsets, velocity shaping, articulation and deterministic humanization. It does not clear, replace or write a clip.

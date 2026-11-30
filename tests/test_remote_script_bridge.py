@@ -421,7 +421,6 @@ def test_shutdown_wakes_pending_requests_and_rejects_new_commands(script_module)
     inst.server = None
     inst.server_thread = None
     inst.client_threads = []
-    inst._teardown_passive_listeners = lambda: None
     calls = []
     inst._start_playback = lambda: calls.append("played")
     worker, replies = start_request(inst, {"type": "start_playback"})

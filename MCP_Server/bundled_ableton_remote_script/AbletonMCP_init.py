@@ -1,4 +1,4 @@
-# AbletonMCP/init.py
+# AbletonMCP_JJ/__init__.py
 from __future__ import absolute_import, print_function, unicode_literals
 
 from _Framework.ControlSurface import ControlSurface
@@ -19,8 +19,19 @@ try:
 except ImportError:
     import queue  # Python 3
 
-# Constants for socket communication
-DEFAULT_PORT = 9877
+# Identity of this fork's control surface. Live names the Control Surface after
+# the Remote Script folder; the installer uses this same name, so this fork can
+# sit in its own slot next to the stock "AbletonMCP" script.
+SCRIPT_NAME = "AbletonMCP_JJ"
+
+# Constants for socket communication. 9878, not 9877: 9877 belongs to the
+# "AbletonMCP" script that may be running in another Control Surface slot.
+DEFAULT_PORT = 9878
+# Optional override: a file holding just the port number, placed next to this
+# __init__.py. Read when the control surface is created.
+PORT_FILE_NAME = "port.txt"
+MIN_PORT = 1024
+MAX_PORT = 65535
 # Loopback, not 0.0.0.0. This socket takes unauthenticated commands that import
 # arbitrary absolute paths, load browser items and drive the transport, so
 # anything that can reach the port controls the DAW. Binding every interface
@@ -81,7 +92,6 @@ SCRIPT_CAPABILITIES = [
     "get_clip_notes",
     "get_device_parameters",
     "get_session_snapshot",
-    "drain_passive_events",
     "set_device_parameter",
 ]
 
@@ -269,6 +279,35 @@ def load_safety_config():
     if len(text) > 65536:
         raise ValueError("Safety configuration exceeds 64 KiB")
     return validate_safety_config(json.loads(text))
+
+
+def read_port_file(directory):
+    """Return (port, message) for the optional port.txt in ``directory``.
+
+    A missing file yields (DEFAULT_PORT, None). A valid file holds one integer
+    in MIN_PORT..MAX_PORT (surrounding whitespace and a UTF-8 BOM, as written
+    by Notepad, are tolerated). Anything else falls back to DEFAULT_PORT. The
+    message, when present, is meant for Live's Log.txt.
+    """
+    path = os.path.join(directory, PORT_FILE_NAME)
+    if not os.path.exists(path):
+        return DEFAULT_PORT, None
+    fallback = "; using default port %d" % DEFAULT_PORT
+    try:
+        with open(path, "rb") as source:
+            raw = source.read(65)
+    except Exception as error:
+        return DEFAULT_PORT, "Could not read %s (%s)%s" % (path, error, fallback)
+    if len(raw) > 64:
+        return DEFAULT_PORT, "Ignoring %s: file too large%s" % (path, fallback)
+    text = raw.decode("utf-8-sig", "replace").strip()
+    if not re.match(r"^[0-9]{1,5}$", text):
+        return DEFAULT_PORT, "Ignoring %s: %r is not a port number%s" % (path, text, fallback)
+    port = int(text)
+    if port < MIN_PORT or port > MAX_PORT:
+        return DEFAULT_PORT, "Ignoring %s: port %d outside %d..%d%s" % (
+            path, port, MIN_PORT, MAX_PORT, fallback)
+    return port, "Using port %d from %s" % (port, path)
 
 
 _WAIT_FOR_TICK = object()
@@ -482,65 +521,52 @@ def step_sequencer_error(midi_clip_type):
 
 
 def create_instance(c_instance):
-    """Create and return the AbletonMCP script instance"""
+    """Create and return the AbletonMCP_JJ script instance"""
     return AbletonMCP(c_instance)
 
 class AbletonMCP(ControlSurface):
-    """AbletonMCP Remote Script for Ableton Live"""
-    
+    """AbletonMCP_JJ Remote Script for Ableton Live"""
+
     def __init__(self, c_instance):
         """Initialize the control surface"""
         ControlSurface.__init__(self, c_instance)
         self.log_message(
-            "AbletonMCP Remote Script initializing... (script v%s)"
-            % SCRIPT_VERSION
+            "%s Remote Script initializing... (script v%s)"
+            % (SCRIPT_NAME, SCRIPT_VERSION)
         )
-        
+
         # Socket server for communication
         self.server = None
         self.client_threads = []
         self.server_thread = None
         self.running = False
-        
+
+        # Resolved on every instance, so re-selecting the control surface
+        # picks up an edited port.txt without restarting Live.
+        self._port, port_message = read_port_file(
+            os.path.dirname(os.path.abspath(__file__)))
+        if port_message:
+            self.log_message(SCRIPT_NAME + ": " + port_message)
+
         # Cache the song reference for easier access
         self._song = self.song()
 
-        # Passive human-UI event queue (drained by MCP → Supabase)
-        self._passive_events = []
-        self._passive_lock = threading.Lock()
-        self._passive_max = 500
-        self._passive_track_count = None
-        self._passive_track_bindings = []  # (track, [(add_name, callback), ...]) for cleanup
-        self._song_passive_callbacks = []
-        
         self._initialize_command_dispatch()
 
         # Start the socket server
         self.start_server()
 
-        # Register LOM listeners for passive capture (after song is ready)
-        try:
-            self._setup_passive_listeners()
-        except Exception as e:
-            self.log_message("Passive listener setup failed: " + str(e))
-            self.log_message(traceback.format_exc())
-        
-        self.log_message("AbletonMCP initialized")
-        
+        self.log_message(SCRIPT_NAME + " initialized")
+
         # Show a message in Ableton
-        self.show_message("AbletonMCP: Listening for commands on port " + str(DEFAULT_PORT))
-    
+        self.show_message(SCRIPT_NAME + ": Listening for commands on port " + str(self._port))
+
     def disconnect(self):
         """Called when Ableton closes or the control surface is removed"""
-        self.log_message("AbletonMCP disconnecting...")
+        self.log_message(SCRIPT_NAME + " disconnecting...")
         self.running = False
         self._shutdown_commands()
 
-        try:
-            self._teardown_passive_listeners()
-        except Exception as e:
-            self.log_message("Passive listener teardown error: " + str(e))
-        
         # Stop the server
         if self.server:
             try:
@@ -559,14 +585,14 @@ class AbletonMCP(ControlSurface):
                 self.log_message("Client thread still alive during disconnect")
         
         ControlSurface.disconnect(self)
-        self.log_message("AbletonMCP disconnected")
+        self.log_message(SCRIPT_NAME + " disconnected")
     
     def start_server(self):
         """Start the socket server in a separate thread"""
         try:
             self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.server.bind((HOST, DEFAULT_PORT))
+            self.server.bind((HOST, self._port))
             self.server.listen(5)  # Allow up to 5 pending connections
             
             self.running = True
@@ -574,10 +600,10 @@ class AbletonMCP(ControlSurface):
             self.server_thread.daemon = True
             self.server_thread.start()
             
-            self.log_message("Server started on port " + str(DEFAULT_PORT))
+            self.log_message("Server started on port " + str(self._port))
         except Exception as e:
             self.log_message("Error starting server: " + str(e))
-            self.show_message("AbletonMCP: Error starting server - " + str(e))
+            self.show_message(SCRIPT_NAME + ": Error starting server - " + str(e))
     
     def _server_thread(self):
         """Server thread implementation - handles client connections"""
@@ -876,7 +902,7 @@ class AbletonMCP(ControlSurface):
         if isinstance(command_type, str) and command_type in INTEGRATION_COMMANDS:
             return INTEGRATION_COMMANDS[command_type][1]
         return command_type in SCRIPT_CAPABILITIES and not (
-            command_type.startswith("get_") or command_type in ("inspect_rack", "drain_passive_events"))
+            command_type.startswith("get_") or command_type == "inspect_rack")
 
     def _execute_command(self, command):
         command_type = command.get("type") if isinstance(command, dict) else None
@@ -1054,7 +1080,7 @@ class AbletonMCP(ControlSurface):
             elif command_type == "get_arrangement_clips":
                 track_index = params.get("track_index", 0)
                 response["result"] = self._get_arrangement_clips(track_index)
-            # Dataset / state-snapshot reads
+            # State-snapshot reads
             elif command_type == "get_clip_notes":
                 track_index = params.get("track_index", 0)
                 clip_index = params.get("clip_index", 0)
@@ -1070,8 +1096,6 @@ class AbletonMCP(ControlSurface):
                     include_notes=include_notes,
                     include_params=include_params,
                 )
-            elif command_type == "drain_passive_events":
-                response["result"] = self._drain_passive_events()
             elif command_type == "set_device_parameter":
                 response["result"] = self._set_device_parameter(
                     params.get("track_index", 0),
@@ -1092,13 +1116,12 @@ class AbletonMCP(ControlSurface):
     def _get_script_info(self):
         """Handshake payload for MCP server version / capability checks."""
         return {
-            "name": "AbletonMCP",
+            "name": SCRIPT_NAME,
             "script_version": SCRIPT_VERSION,
             "protocol_version": PROTOCOL_VERSION,
-            "port": DEFAULT_PORT,
+            "port": getattr(self, "_port", DEFAULT_PORT),
             "capabilities": list(SCRIPT_CAPABILITIES),
             "snapshot_schema": "ableton_mcp_snapshot_v2",
-            "passive_listeners": True,
         }
     
     def _safe_song_property(self, attr, cast, default):
@@ -3004,273 +3027,7 @@ class AbletonMCP(ControlSurface):
         except:
             return "unknown"
 
-    # ── Passive human-UI listeners ──────────────────────────────────────────────
-
-    def _enqueue_passive(self, event_type, detail=None, track_index=None, clip_index=None):
-        """Append a coarse human-UI event (capped FIFO)."""
-        evt = {
-            "type": event_type,
-            "ts": time.time(),
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "detail": detail if detail is not None else {},
-        }
-        with self._passive_lock:
-            self._passive_events.append(evt)
-            if len(self._passive_events) > self._passive_max:
-                self._passive_events = self._passive_events[-self._passive_max:]
-
-    def _drain_passive_events(self):
-        """Return and clear the passive event queue (called by MCP poller)."""
-        with self._passive_lock:
-            events = list(self._passive_events)
-            self._passive_events = []
-        return {"events": events, "count": len(events)}
-
-    def _safe_add_listener(self, obj, add_name, callback):
-        try:
-            if obj is not None and hasattr(obj, add_name):
-                getattr(obj, add_name)(callback)
-                return True
-        except Exception as e:
-            self.log_message("add listener %s failed: %s" % (add_name, str(e)))
-        return False
-
-    def _safe_remove_listener(self, obj, remove_name, callback):
-        try:
-            if obj is not None and hasattr(obj, remove_name):
-                getattr(obj, remove_name)(callback)
-        except Exception:
-            pass
-
-    def _setup_passive_listeners(self):
-        """Register high-signal LOM listeners for Mode C / assisted human edits."""
-        song = self._song
-
-        def on_tempo():
-            try:
-                self._enqueue_passive("tempo_changed", {"tempo": float(song.tempo)})
-            except Exception:
-                self._enqueue_passive("tempo_changed")
-
-        def on_sig_num():
-            try:
-                self._enqueue_passive(
-                    "time_signature_changed",
-                    {
-                        "signature_numerator": int(song.signature_numerator),
-                        "signature_denominator": int(song.signature_denominator),
-                    },
-                )
-            except Exception:
-                self._enqueue_passive("time_signature_changed")
-
-        def on_sig_den():
-            on_sig_num()
-
-        def on_is_playing():
-            try:
-                self._enqueue_passive(
-                    "playback_changed",
-                    {"is_playing": bool(song.is_playing)},
-                )
-            except Exception:
-                self._enqueue_passive("playback_changed")
-
-        def on_tracks():
-            count = len(song.tracks)
-            previous = getattr(self, "_passive_track_count", None)
-            self._passive_track_count = count
-            detail = {"track_count": count}
-            if previous is not None:
-                detail["previous_count"] = previous
-                detail["removed"] = count < previous
-                detail["added"] = count > previous
-            self._enqueue_passive("tracks_changed", detail)
-            try:
-                self._rebind_track_listeners()
-            except Exception as e:
-                self.log_message("rebind track listeners failed: " + str(e))
-
-        self._safe_add_listener(song, "add_tempo_listener", on_tempo)
-        self._safe_add_listener(song, "add_signature_numerator_listener", on_sig_num)
-        self._safe_add_listener(song, "add_signature_denominator_listener", on_sig_den)
-        self._safe_add_listener(song, "add_is_playing_listener", on_is_playing)
-        self._safe_add_listener(song, "add_tracks_listener", on_tracks)
-
-        self._song_passive_callbacks = [
-            ("tempo_listener", on_tempo),
-            ("signature_numerator_listener", on_sig_num),
-            ("signature_denominator_listener", on_sig_den),
-            ("is_playing_listener", on_is_playing),
-            ("tracks_listener", on_tracks),
-        ]
-
-        self._rebind_track_listeners()
-        self.log_message("Passive LOM listeners registered")
-
-    def _teardown_passive_listeners(self):
-        song = getattr(self, "_song", None)
-        for suffix, cb in getattr(self, "_song_passive_callbacks", []):
-            self._safe_remove_listener(song, "remove_" + suffix, cb)
-        self._clear_track_listeners()
-
-    def _clear_track_listeners(self):
-        for track, bindings in getattr(self, "_passive_track_bindings", []):
-            for add_name, callback in bindings:
-                remove_name = "remove_" + add_name[len("add_"):]
-                target = getattr(callback, "_passive_target", None)
-                if target is not None:
-                    self._safe_remove_listener(target, remove_name, callback)
-                else:
-                    self._safe_remove_listener(track, remove_name, callback)
-        self._passive_track_bindings = []
-
-    def _rebind_track_listeners(self):
-        self._clear_track_listeners()
-        song = self._song
-        for track_index, track in enumerate(song.tracks):
-            bindings = []
-
-            def make_track_cb(kind, t_index):
-                def _cb():
-                    detail = {}
-                    try:
-                        t = song.tracks[t_index]
-                        if kind == "name_changed":
-                            detail["name"] = t.name
-                        elif kind == "mute_changed":
-                            detail["mute"] = bool(t.mute)
-                        elif kind == "solo_changed":
-                            detail["solo"] = bool(t.solo)
-                        elif kind == "arm_changed":
-                            detail["arm"] = self._safe_arm(t)
-                        elif kind == "devices_changed":
-                            detail["device_count"] = len(t.devices)
-                        elif kind == "volume_changed":
-                            detail["volume"] = float(t.mixer_device.volume.value)
-                        elif kind == "panning_changed":
-                            detail["panning"] = float(t.mixer_device.panning.value)
-                    except Exception:
-                        pass
-                    self._enqueue_passive(kind, detail, track_index=t_index)
-                return _cb
-
-            pairs = [
-                ("add_name_listener", "name_changed"),
-                ("add_mute_listener", "mute_changed"),
-                ("add_solo_listener", "solo_changed"),
-                ("add_arm_listener", "arm_changed"),
-                ("add_devices_listener", "devices_changed"),
-            ]
-            for add_name, kind in pairs:
-                cb = make_track_cb(kind, track_index)
-                if self._safe_add_listener(track, add_name, cb):
-                    bindings.append((add_name, cb))
-
-            try:
-                mixer = track.mixer_device
-                vol_cb = make_track_cb("volume_changed", track_index)
-                vol_cb._passive_target = mixer.volume
-                if self._safe_add_listener(mixer.volume, "add_value_listener", vol_cb):
-                    bindings.append(("add_value_listener", vol_cb))
-                pan_cb = make_track_cb("panning_changed", track_index)
-                pan_cb._passive_target = mixer.panning
-                if self._safe_add_listener(mixer.panning, "add_value_listener", pan_cb):
-                    bindings.append(("add_value_listener", pan_cb))
-            except Exception as e:
-                self.log_message("mixer listeners failed on track %d: %s" % (track_index, str(e)))
-
-            try:
-                for clip_index, slot in enumerate(track.clip_slots):
-                    def make_slot_cb(t_index, c_index):
-                        def _cb():
-                            has = False
-                            try:
-                                has = bool(song.tracks[t_index].clip_slots[c_index].has_clip)
-                            except Exception:
-                                pass
-                            self._enqueue_passive(
-                                "clip_slot_changed",
-                                {"has_clip": has},
-                                track_index=t_index,
-                                clip_index=c_index,
-                            )
-                            try:
-                                self._bind_clip_listeners(t_index, c_index)
-                            except Exception:
-                                pass
-                        return _cb
-
-                    slot_cb = make_slot_cb(track_index, clip_index)
-                    slot_cb._passive_target = slot
-                    if self._safe_add_listener(slot, "add_has_clip_listener", slot_cb):
-                        bindings.append(("add_has_clip_listener", slot_cb))
-                    if slot.has_clip:
-                        self._bind_clip_listeners(track_index, clip_index, bindings)
-            except Exception as e:
-                self.log_message("clip slot listeners failed on track %d: %s" % (track_index, str(e)))
-
-            self._passive_track_bindings.append((track, bindings))
-
-    def _bind_clip_listeners(self, track_index, clip_index, bindings=None):
-        try:
-            track = self._song.tracks[track_index]
-            slot = track.clip_slots[clip_index]
-            if not slot.has_clip:
-                return
-            clip = slot.clip
-
-            def on_name():
-                name = ""
-                try:
-                    name = clip.name
-                except Exception:
-                    pass
-                self._enqueue_passive(
-                    "clip_name_changed",
-                    {"name": name},
-                    track_index=track_index,
-                    clip_index=clip_index,
-                )
-
-            def on_notes():
-                self._enqueue_passive(
-                    "clip_notes_changed",
-                    {},
-                    track_index=track_index,
-                    clip_index=clip_index,
-                )
-
-            def on_playing():
-                playing = False
-                try:
-                    playing = bool(clip.is_playing)
-                except Exception:
-                    pass
-                self._enqueue_passive(
-                    "clip_playing_changed",
-                    {"is_playing": playing},
-                    track_index=track_index,
-                    clip_index=clip_index,
-                )
-
-            for add_name, cb in [
-                ("add_name_listener", on_name),
-                ("add_notes_listener", on_notes),
-                ("add_playing_status_listener", on_playing),
-            ]:
-                cb._passive_target = clip
-                if self._safe_add_listener(clip, add_name, cb):
-                    if bindings is not None:
-                        bindings.append((add_name, cb))
-        except Exception as e:
-            self.log_message(
-                "bind clip listeners %d/%d failed: %s"
-                % (track_index, clip_index, str(e))
-            )
-
-    # ── Dataset / state snapshot helpers ──────────────────────────────────────
+    # ── State snapshot helpers ──────────────────────────────────────
 
     def _safe_attr(self, obj, attr, cast=None, default=None):
         try:
@@ -3744,7 +3501,7 @@ class AbletonMCP(ControlSurface):
             raise
 
     def _get_session_snapshot(self, include_notes=True, include_params=True):
-        """Full v2 project state dump for trajectory dataset recording."""
+        """Full v2 project state dump: session, tracks, clips, devices and mixer."""
         try:
             session = self._get_session_info()
             tracks = []

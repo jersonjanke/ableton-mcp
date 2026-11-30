@@ -84,7 +84,7 @@ def handshake(send_command) -> dict[str, Any]:
             info["up_to_date"] = False
             logger.warning(
                 "Ableton Remote Script is outdated (no get_script_info). "
-                "Expected %s. Run `ableton-mcp-install-script`, then restart "
+                "Expected %s. Run `ableton-mcp-jj-install`, then restart "
                 "Live.",
                 EXPECTED_REMOTE_SCRIPT_VERSION,
             )
@@ -104,7 +104,7 @@ def handshake(send_command) -> dict[str, Any]:
     elif info.get("script_version") and info.get("script_version") != "legacy":
         logger.warning(
             "Remote Script v%s loaded, package expects v%s — run "
-            "`ableton-mcp-install-script`, then restart Ableton.",
+            "`ableton-mcp-jj-install`, then restart Ableton.",
             info.get("script_version"),
             EXPECTED_REMOTE_SCRIPT_VERSION,
         )
@@ -121,6 +121,6 @@ def require_capability(name: str) -> str | None:
         f"Ableton Remote Script missing capability '{name}' "
         f"(loaded={info.get('script_version')!r}, "
         f"expected={EXPECTED_REMOTE_SCRIPT_VERSION}). "
-        f"Run `ableton-mcp-install-script` to update the User Remote Script, "
+        f"Run `ableton-mcp-jj-install` to update the AbletonMCP_JJ Remote Script, "
         f"then restart Ableton Live."
     )
