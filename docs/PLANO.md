@@ -310,6 +310,15 @@ conferidos em 30/11/2026:
   - Relatório: diferença do `Live-plugins-1.db` (leitura `mode=ro`) antes e depois, mais
     o trecho novo do `PluginScanner.txt`. Ex.: "entraram X e Y; Z falhou no scan".
   - Fecha a dor D13 sem tocar na tela.
+  - **Aprendido em 30/11 ao reabrir o Live:**
+    - Fechar com `CloseMainWindow()` (WM_CLOSE) levou 2 s, com o título sem `*`.
+    - Ao abrir sem a SSL 2+, o Live mostra a caixa **"Audio is disabled…"** e só carrega as
+      Control Surfaces depois do OK. Assim nenhum MCP responde, e
+      `Application.press_current_dialog_button` não serve, porque o script ainda não existe.
+    - O 3B.1 precisa achar essa caixa pelo Windows (janela do processo do Live) e
+      confirmar o OK, mas só para avisos conhecidos e só de informação. Diálogo de salvar:
+      parar e perguntar.
+    - Sem `Song.is_modified`: usar o `*` no título da janela para saber se há alterações.
 - [ ] **3B.2 Rescan completo (equivalente a Alt + Rescan)** (P, investigar)
   - Com o Live fechado: renomear `Live-plugins-1.db` para backup e abrir o Live, que
     refaz o banco.
