@@ -167,7 +167,7 @@ class Song(Recorded):
         self.veto = None
         self.async_writes = async_writes
         self.no_resampling = self.dead_fire = self.frozen = False
-        self.bta_on_fire = self.session_on_fire = False
+        self.bta_on_fire = self.session_on_fire = self.session_on_record = False
         self.pinned_implicit = []  # auto-armed regardless of the selection (another control surface)
         self.undo_depth = self.undo_max = self.undo_steps = 0
         self.scenes = [object(), object()]
@@ -269,6 +269,8 @@ class Song(Recorded):
 
     def open_clip(self, slot):
         slot.clip = Clip(self, "C:/Sets/Teste/Samples/Recorded/%s 0001.wav" % slot._track.name)
+        if self.session_on_record:  # Live 12.2.2: lit when the slot starts recording (after any count-in)
+            object.__setattr__(self, "session_record", True)
 
     def close_clip(self, slot, beats):
         clip = slot.clip
@@ -507,6 +509,54 @@ def test_slot_fire_lighting_session_record_is_not_mistaken_for_the_user(rs):
     rig.start(start_beat=0.0, end_beat=4.0)
     job = rig.run_out()
     assert job.state == "done" and rig.song.session_record is False
+
+
+@pytest.mark.parametrize("count_in", [0, 1])
+def test_session_record_lit_when_recording_starts_is_not_the_user(rs, count_in):
+    # Live 12.2.2 (30/11/2026): with a 1-bar count-in the Session Record button lights only when the
+    # slot starts recording, after the count-in; the first real capture aborted on it.
+    rig = make_rig(rs)
+    rig.song.count_in_duration = count_in
+    rig.song.session_on_record = True
+    before = state_of(rig.song)
+    started, error = rig.start(start_beat=0.0, end_beat=8.0)
+    assert error is None, error
+    job = rig.run_out()
+    assert job.state == "done" and job.error is None, job.error
+    assert rig.song.session_record is False
+    assert state_of(rig.song) == before
+
+
+def test_short_take_with_default_clip_length_is_not_done(rs):
+    # A one-bar capture cut short: Live may report the clip as 4 beats long while it holds a few frames.
+    rig = make_rig(rs)
+    song = rig.song
+    rig.start(start_beat=0.0, end_beat=4.0)
+    rig.tick()
+    slot = song._recording_slot
+    assert slot is not None and slot.clip.is_recording
+    song.close_clip(slot, 0.05)
+    slot.clip.length = 4.0
+    song._recording_slot = None
+    job = rig.run_out()
+    assert job.state == "aborted" and job.error["code"] == "stopped_early", job.error
+
+
+def test_session_record_switched_off_mid_capture_is_not_done(rs):
+    # Switching Session Record off ends the take early while the transport keeps playing.
+    rig = make_rig(rs)
+    song = rig.song
+    song.session_on_record = True
+    rig.start(start_beat=0.0, end_beat=16.0)
+    for _ in range(5):
+        rig.tick()
+    slot = song._recording_slot
+    assert slot is not None and slot.clip.is_recording
+    object.__setattr__(song, "session_record", False)
+    song.close_clip(slot, slot._recorded)
+    song._recording_slot = None
+    job = rig.run_out()
+    assert job.state == "aborted" and job.error["code"] == "stopped_early" and job.partial, job.error
 
 
 # ---------------------------------------------------------------- preconditions

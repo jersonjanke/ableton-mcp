@@ -68,7 +68,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.0+jj.4"
+SCRIPT_VERSION = "1.9.0+jj.5"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -1577,7 +1577,6 @@ class _CaptureJob(object):
         self.outer_undo_open = True   # start_capture's request holds an undo step until it closes
         self.fired = self.started_transport = self.session_record_triggered = False
         self.playhead_moved = False
-        self.session_baseline = None
         self.fired_at = self.rec_start_beat = self.rec_start_at = None
         self.last_beat = self.last_at = self.moved_at = None
         self.current_beat = None
@@ -1817,12 +1816,12 @@ class _CaptureJob(object):
             self.track = None
             return self.fail("capture_track_deleted", "The temporary capture track was deleted during the capture",
                              "aborted", partial=True)
-        session_record = bool(capture_read(song, "session_record", False))
-        if self.session_baseline is None:
-            # Whatever firing the capture slot itself did to the Session Record button.
-            self.session_baseline = session_record
-        if capture_read(song, "record_mode", False) or (self.method == "slot" and session_record and not self.session_baseline):
-            return self.fail("user_started_recording", "Arrangement or Session Record was switched on during the "
+        # Only Arrangement Record means the user stepped in. The Session Record button is lit by the capture
+        # itself: on Live 12.2.2 it turns on when the fired slot starts recording, i.e. after the count-in,
+        # not at the fire (seen on 30/11/2026), so it cannot be told apart from a user press. It was off
+        # before the capture (start precondition) and the teardown switches it off again.
+        if capture_read(song, "record_mode", False):
+            return self.fail("user_started_recording", "Arrangement Record was switched on during the "
                              "capture; stopped to protect the set", "aborted", partial=True)
         self.observe(song)
         slot = self.recording_slot()
@@ -1855,11 +1854,15 @@ class _CaptureJob(object):
         if not recording:
             self.slot = slot
             self.read_clip()
-            recorded = (self.file or {}).get("length_beats")
-            if playing or (recorded is not None and recorded >= self.length - CAPTURE_POSITION_TOLERANCE):
+            complete = self.take_complete()
+            if complete or (complete is None and playing):
                 self.progress = 1.0
                 self.outcome = "done"
                 return self.begin_teardown()
+            if playing:
+                return self.fail("stopped_early", "The take ended at %s of %s beats while the transport kept playing "
+                                 "(Session Record switched off?); the file is partial"
+                                 % ((self.file or {}).get("length_beats"), self.length), "aborted", partial=True)
             return self.fail("stopped_early", "Playback stopped at beat %s, before the capture end (%s); the file is partial"
                              % (beat, self.end_beat), "aborted", partial=True)
         if not playing:
@@ -1881,6 +1884,18 @@ class _CaptureJob(object):
             return self.fail("overrun", "The capture ran far past its estimated %.1f s" % self.estimated_s,
                              "aborted", partial=True)
         self.last_beat, self.last_at = beat, now
+
+    def take_complete(self):
+        """True/False when the finished clip's length settles it, None when unreadable. Frames win over beats:
+        a cut-short take on Live 12.2.2 reported length 4.0 beats for 4096 frames (30/11/2026)."""
+        info = self.file or {}
+        beats, frames, rate = info.get("length_beats"), info.get("sample_length"), info.get("sample_rate")
+        if frames is not None and rate and self.tempo:
+            beat_frames = 60.0 / self.tempo * rate
+            return frames >= (self.length - CAPTURE_POSITION_TOLERANCE) * beat_frames
+        if beats is not None:
+            return beats >= self.length - CAPTURE_POSITION_TOLERANCE
+        return None
 
     def read_clip(self):
         slot = self.slot
@@ -1958,7 +1973,7 @@ class _CaptureJob(object):
                     self.script._owned_track_cleanup(self.track)
                 except Exception as error:
                     self.restore["failures"].append({"field": "capture_track", "message": capture_text(error, 200)})
-            if (self.session_record_triggered or self.session_baseline) and capture_read(song, "session_record", False):
+            if self.fired and capture_read(song, "session_record", False):
                 entry = {"label": "session_record", "owner": song, "attr": "session_record", "original": False,
                          "written": True, "tolerance": None, "check": None}
                 self.restore_entry(entry)
