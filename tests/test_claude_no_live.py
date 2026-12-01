@@ -122,6 +122,14 @@ def test_topmost_only_while_live_or_the_terminal_is_active(cnl):
     assert not cnl.wants_topmost(99, 5, 7, 42) and not cnl.wants_topmost(0, 0, 7, 42)
 
 
+def test_device_window_drops_topmost_under_other_apps_only(cnl):
+    # Live or a plugin window in front: just drop the flag (plugin windows can then come in front)
+    assert cnl.device_slot_below(99, 42, 42) is None
+    # another app in front: slot the terminal under it
+    assert cnl.device_slot_below(99, 5, 42) == 99
+    assert cnl.device_slot_below(0, 0, 42) is None
+
+
 @pytest.mark.parametrize("kwargs, expected", [
     (dict(live_ready_for=30, device_present=True, device_absent_for=0, wt_open=True, dismissed=False), "close"),
     (dict(live_ready_for=30, device_present=True, device_absent_for=0, wt_open=False, dismissed=False), None),

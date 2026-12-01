@@ -250,6 +250,17 @@ def wants_topmost(fg_hwnd: int, fg_pid: int, term_hwnd: int, live_pid: int | Non
     return fg_hwnd == term_hwnd or (live_pid is not None and fg_pid == live_pid)
 
 
+def device_slot_below(fg_hwnd: int, fg_pid: int, live_pid: int | None) -> int | None:
+    """Where the device's window goes when it loses Max's topmost flag.
+
+    Live (or one of its plugin windows) in front: nowhere special, the window stays among Live's
+    owned windows and the one clicked last wins. Another app in front: under that app.
+    """
+    if not fg_hwnd or fg_pid == live_pid:
+        return None
+    return fg_hwnd
+
+
 def plan_b_action(*, live_ready_for: float | None, device_present: bool, device_absent_for: float,
                   wt_open: bool, dismissed: bool, grace: float = DEVICE_GRACE_SECONDS) -> str | None:
     """'open' the Windows Terminal viewer, 'close' it, or None.
@@ -1371,13 +1382,13 @@ class Companion:
             self.w.show(self.device, True)
             self.device_target = None
         # Max's "float" makes it always-on-top for the whole desktop. Make it belong to Live's main
-        # window instead (above Live, behind other apps), and drop the topmost flag whenever another
-        # app is active.
+        # window instead (above Live, behind other apps) and never keep the topmost flag: plugin
+        # windows also belong to Live's main window, so the one clicked last comes in front.
         if live and self.w.owner(self.device) != live:
             self.w.set_owner(self.device, live)
             self.log.info("janela do device presa à janela do Live")
-        if fg_pid != self.live_pid and self.w.is_topmost(self.device):
-            self.w.set_topmost(self.device, False, below=fg)
+        if self.w.is_topmost(self.device):
+            self.w.set_topmost(self.device, False, below=device_slot_below(fg, fg_pid, self.live_pid))
         if now - self.device_seen >= DEVICE_WINDOW_SETTLE_SECONDS:
             target = self.target_rect("device", live or self.device)
             if not self.close_enough(self.w.rect(self.device), target):
