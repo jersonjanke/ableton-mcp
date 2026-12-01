@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Terminal (spike)</title>
+<link rel="stylesheet" href="/static/xterm.css">
+<style>
+  :root { --bg: #1e1e1e; --bar: #2b2b2b; --fg: #cccccc; --link: #9cdcfe; --keys: #dcdcaa; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); overflow: hidden;
+               font: 11px/16px "Segoe UI", Arial, sans-serif; }
+  #bar { display: flex; gap: 10px; align-items: center; height: 16px; padding: 1px 6px; background: var(--bar);
+         white-space: nowrap; overflow: hidden; }
+  #bar a { color: var(--link); text-decoration: none; }
+  #bar a.on { color: #fff; font-weight: 700; }
+  #modes { display: flex; gap: 6px; }
+  #keys { color: var(--keys); overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+  #st { flex: none; }
+  #term { position: absolute; top: 18px; left: 0; right: 0; bottom: 0; padding: 2px 4px; }
+</style>
+</head>
+<body>
+<div id="bar"><b id="lbl"></b><span id="modes"></span><span id="keys"></span><span id="st">…</span></div>
+<div id="term"></div>
+<script id="cfg" type="application/json">__CFG__</script>
+<script src="/static/xterm.js"></script>
+<script src="/static/addon-fit.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
