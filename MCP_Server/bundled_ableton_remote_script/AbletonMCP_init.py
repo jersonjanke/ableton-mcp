@@ -68,7 +68,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.0+jj.6"
+SCRIPT_VERSION = "1.9.0+jj.8"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -413,6 +413,365 @@ def read_port_file(directory):
     return port, "Using port %d from %s" % (port, path)
 
 
+# ── Status bar: one pt-BR line per action, in Live's own message area ───────
+# Only commands that change the set are announced (reads would flicker), plus
+# the progress of a resample capture. Labels are best effort: a name that
+# cannot be read falls back to a number, and nothing here may raise.
+STATUS_PREFIX = "◆ Claude: "
+STATUS_MAX_CHARS = 120
+STATUS_BROWSER_EXTENSIONS = (".adv", ".adg", ".amxd", ".vstpreset", ".aupreset", ".fxp", ".fxb",
+                             ".agr", ".alc", ".als", ".asd")
+STATUS_SONG_SETTINGS = {
+    "metronome": "metrônomo", "overdub": "overdub", "arrangement_overdub": "overdub do arranjo",
+    "scale_mode": "escala", "groove_amount": "groove", "swing_amount": "swing",
+    "signature_numerator": "compasso", "signature_denominator": "compasso", "root_note": "tônica",
+}
+STATUS_MIXER_FIELDS = (("panning", "pan"), ("sends", "sends"), ("mute", "mute"), ("solo", "solo"),
+                       ("exclusive_solo", "solo"), ("arm", "arm"))
+STATUS_BATCH_NAMES = {
+    "create_midi_track": "faixas", "create_audio_track": "faixas", "set_track_name": "nomes",
+    "create_clip": "clips", "create_audio_clip": "áudio", "add_notes_to_clip": "notas", "modify_notes": "notas",
+    "clear_notes_from_clip": "notas", "set_clip_name": "nomes", "set_arrangement_clip_name": "nomes",
+    "set_tempo": "tempo", "set_song_settings": "ajustes do set", "fire_clip": "play", "stop_clip": "stop",
+    "delete_clip": "clips", "load_instrument_or_effect": "devices", "load_browser_item": "devices",
+    "duplicate_session_clip_to_arrangement": "arranjo", "duplicate_to_arrangement": "arranjo",
+    "create_locator": "marcadores", "set_device_parameter": "parâmetros", "set_device_parameter_value": "parâmetros",
+    "set_rack_chain": "racks", "edit_simpler": "Simpler", "move_device": "ordem dos devices",
+    "delete_device": "devices", "edit_structure": "estrutura", "set_track_routing": "roteamento",
+    "set_track_mixer": "mixer",
+}
+CAPTURE_STATUS = {
+    "counting_in": "contagem antes de gravar...",
+    "finishing": "captura gravada, parando o transporte...",
+    "restoring": "restaurando o set...",
+    "cancelled": "captura cancelada",
+    "aborted": "captura interrompida; confira o set",
+}
+
+
+def status_line(text):
+    """Prefix, flatten and cap a status text; None stays None."""
+    if not text:
+        return None
+    flat = " ".join(str(text).split())
+    line = STATUS_PREFIX + flat
+    if len(line) > STATUS_MAX_CHARS:
+        line = line[:STATUS_MAX_CHARS - 3].rstrip() + "..."
+    return line
+
+
+# The companion "Claude no Live" (tools/claude_no_live) paints the same lines in a
+# coloured strip under its terminal. Each line goes to its local server as one UDP
+# datagram carrying the companion's secret: fire and forget, never blocking Live's
+# thread. No companion installed (no secret.txt), no datagram, no error.
+STATUS_RELAY_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                                "ableton-mcp-jj", "terminal")
+STATUS_RELAY_DEFAULT_PORT = 9879
+STATUS_RELAY_KINDS = ("action", "progress", "done", "fail")
+STATUS_RELAY_REFRESH_SECONDS = 30.0
+STATUS_RELAY_MAX_TEXT = 300
+STATUS_RELAY_MAX_BYTES = 2048
+
+
+def status_relay_payload(text, kind, secret):
+    """The datagram for one status line, or None when it cannot be built."""
+    if not text or not secret:
+        return None
+    flat = " ".join(str(text).split())[:STATUS_RELAY_MAX_TEXT]
+    if kind not in STATUS_RELAY_KINDS:
+        kind = "action"
+    data = json.dumps({"k": secret, "v": 1, "text": flat, "kind": kind}, ensure_ascii=False).encode("utf-8")
+    return data if len(data) <= STATUS_RELAY_MAX_BYTES else None
+
+
+def read_status_relay_target(directory):
+    """(secret, port) of an installed companion, or None. Never raises."""
+    import io
+    try:
+        with io.open(os.path.join(directory, "secret.txt"), "r", encoding="ascii") as source:
+            secret = source.read(200).strip()
+    except Exception:
+        return None
+    if len(secret) < 33 or not secret.startswith("k") or not secret.isalnum():
+        return None
+    port = STATUS_RELAY_DEFAULT_PORT
+    try:
+        with io.open(os.path.join(directory, "config.json"), "r", encoding="utf-8") as source:
+            config = json.loads(source.read(65536))
+        value = config.get("port") if isinstance(config, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool) and MIN_PORT <= value <= MAX_PORT:
+            port = value
+    except Exception:
+        pass
+    return secret, port
+
+
+class StatusRelay(object):
+    """Sends status lines to the companion; re-reads its secret and port now and then."""
+
+    def __init__(self, directory=STATUS_RELAY_DIR, clock=None, socket_factory=None):
+        self.directory = directory
+        self.clock = clock or time.time
+        self.socket_factory = socket_factory or (lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        self.sock = None
+        self.target = None
+        self.loaded_at = None
+
+    def _target(self):
+        now = self.clock()
+        if self.loaded_at is None or now - self.loaded_at >= STATUS_RELAY_REFRESH_SECONDS:
+            self.loaded_at = now
+            self.target = read_status_relay_target(self.directory)
+        return self.target
+
+    def send(self, text, kind="action"):
+        try:
+            target = self._target()
+            if target is None:
+                return False
+            payload = status_relay_payload(text, kind, target[0])
+            if payload is None:
+                return False
+            if self.sock is None:
+                sock = self.socket_factory()
+                sock.setblocking(False)
+                self.sock = sock
+            self.sock.sendto(payload, ("127.0.0.1", target[1]))
+            return True
+        except Exception:
+            return False
+
+    def close(self):
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def status_browser_name(uri):
+    """'query:Plugins#VST3:Arturia:Piano%20V3' -> 'Piano V3'; None when unreadable."""
+    if not isinstance(uri, str) or not uri.strip():
+        return None
+    tail = uri.rsplit("#", 1)[-1].rsplit(":", 1)[-1]
+    try:
+        from urllib.parse import unquote
+    except ImportError:  # pragma: no cover - Python 2 era Live
+        from urllib import unquote
+    name = unquote(tail).strip()
+    base, ext = os.path.splitext(name)
+    if ext.lower() in STATUS_BROWSER_EXTENSIONS:
+        name = base.strip()
+    return name or None
+
+
+def _status_slot(params):
+    index = params.get("clip_index", 0)
+    if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+        return " (slot %d)" % (index + 1)
+    return ""
+
+
+def _status_count(value):
+    return len(value) if isinstance(value, (list, tuple)) else None
+
+
+def _status_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return "%g" % value
+
+
+def status_batch_summary(commands):
+    names = []
+    for entry in commands if isinstance(commands, (list, tuple)) else ():
+        kind = entry.get("type") if isinstance(entry, dict) else None
+        if not isinstance(kind, str):
+            continue
+        name = STATUS_BATCH_NAMES.get(kind, kind.replace("_", " "))
+        if name not in names:
+            names.append(name)
+    if not names:
+        return ""
+    shown = ", ".join(names[:3])
+    return " (%s%s)" % (shown, ", +%d" % (len(names) - 3) if len(names) > 3 else "")
+
+
+def status_message(command_type, params, track=None, device=None):
+    """What a write command is about to do, in pt-BR; None for reads and unknowns.
+
+    ``track(params)`` and ``device(params)`` return display labels (track name,
+    (device name, parameter name)) or None; they are optional so the text can
+    be built, and tested, without Live.
+    """
+    if not isinstance(command_type, str):
+        return None
+    p = params if isinstance(params, dict) else {}
+    track_name = None
+    if track is not None:
+        try:
+            track_name = track(p)
+        except Exception:
+            track_name = None
+    if not track_name:
+        index = p.get("track_index", 0)
+        kind = p.get("track_type", "track")
+        if kind == "master":
+            track_name = "Main"
+        elif isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+            track_name = ("return %d" if kind == "return" else "%d") % (index + 1)
+        else:
+            track_name = "?"
+    on = " na faixa " + track_name
+    of = " da faixa " + track_name
+    slot = _status_slot(p)
+
+    def device_label():
+        names = None
+        if device is not None:
+            try:
+                names = device(p)
+            except Exception:
+                names = None
+        dev_name, param_name = names if isinstance(names, tuple) and len(names) == 2 else (None, None)
+        if not dev_name:
+            path = p.get("device_path")
+            index = path[0] if isinstance(path, list) and path else p.get("device_index", 0)
+            dev_name = "device %d" % (index + 1) if isinstance(index, int) and not isinstance(index, bool) else "device"
+        return dev_name, param_name
+
+    if command_type == "create_midi_track":
+        return "criando uma faixa MIDI"
+    if command_type == "create_audio_track":
+        return "criando uma faixa de áudio"
+    if command_type == "set_track_name":
+        return "renomeando a faixa %s para %s" % (track_name, p.get("name", ""))
+    if command_type == "create_clip":
+        length = _status_number(p.get("length", 4.0))
+        return "criando um clip%s%s%s" % (" de %s tempos" % length if length else "", on, slot)
+    if command_type == "create_audio_clip":
+        return "importando áudio" + on + slot
+    if command_type == "add_notes_to_clip":
+        count = _status_count(p.get("notes"))
+        return "escrevendo %s%s%s" % ("%d notas" % count if count is not None else "notas", on, slot)
+    if command_type == "clear_notes_from_clip":
+        return "apagando as notas do clip" + on + slot
+    if command_type in ("set_clip_name", "set_arrangement_clip_name"):
+        where = slot if command_type == "set_clip_name" else " (arranjo)"
+        return "renomeando um clip%s%s para %s" % (on, where, p.get("name", ""))
+    if command_type == "set_tempo":
+        tempo = _status_number(p.get("tempo"))
+        return "mudando o tempo para %s BPM" % tempo if tempo else "mudando o tempo"
+    if command_type == "fire_clip":
+        return "tocando o clip" + on + slot
+    if command_type == "stop_clip":
+        return "parando o clip" + on + slot
+    if command_type == "delete_clip":
+        return "apagando o clip" + on + slot
+    if command_type == "start_playback":
+        return "dando play"
+    if command_type == "stop_playback":
+        return "parando o transporte"
+    if command_type in ("load_instrument_or_effect", "load_browser_item"):
+        name = status_browser_name(p.get("uri") if command_type == "load_instrument_or_effect" else p.get("item_uri"))
+        return "carregando %s%s" % (name or "um item do browser", on)
+    if command_type == "switch_to_arrangement_view":
+        return "abrindo o Arrangement"
+    if command_type == "set_current_song_time":
+        beat = _status_number(p.get("time", 0.0))
+        return "levando o cursor ao tempo %s" % beat if beat else "levando o cursor ao início"
+    if command_type in ("duplicate_session_clip_to_arrangement", "duplicate_to_arrangement"):
+        return "copiando o clip%s%s para o arranjo" % (of, slot)
+    if command_type == "map_rack_magnitude":
+        return "mapeando o macro %s%s" % (p.get("macro_name", "Magnitude"), on)
+    if command_type == "create_locator":
+        name = p.get("name")
+        return "criando o marcador %s" % name if name else "criando um marcador"
+    if command_type in ("set_device_parameter", "set_device_parameter_value"):
+        dev_name, param_name = device_label()
+        return "ajustando %s%s%s" % (param_name + " em " if param_name else "", dev_name, on)
+    if command_type == "set_song_settings":
+        parts = []
+        for key in sorted(p):
+            if key == "tempo":
+                tempo = _status_number(p[key])
+                label = "tempo %s BPM" % tempo if tempo else "tempo"
+            else:
+                label = STATUS_SONG_SETTINGS.get(key, key.replace("_", " "))
+            if label not in parts:
+                parts.append(label)
+        return "ajustando o set: " + ", ".join(parts) if parts else "ajustando o set"
+    if command_type == "jump_to_cue":
+        cue = p.get("cue_index")
+        return "indo para o marcador %d" % (cue + 1) if isinstance(cue, int) and not isinstance(cue, bool) else "indo para um marcador"
+    if command_type == "stop_all_clips":
+        return "parando todos os clips"
+    if command_type == "modify_notes":
+        count = _status_count(p.get("notes"))
+        return "editando %s%s%s" % ("%d notas" % count if count is not None else "notas", on, slot)
+    if command_type == "set_rack_chain":
+        dev_name, _ = device_label()
+        return "ajustando uma cadeia de %s%s" % (dev_name, on)
+    if command_type == "edit_simpler":
+        dev_name, _ = device_label()
+        return "ajustando %s%s" % (dev_name, on)
+    if command_type == "move_device":
+        dev_name, _ = device_label()
+        position = p.get("position")
+        where = " para a posição %d" % (position + 1) if isinstance(position, int) and not isinstance(position, bool) else ""
+        return "movendo %s%s%s" % (dev_name, where, on)
+    if command_type == "delete_device":
+        dev_name, _ = device_label()
+        return "removendo %s%s" % (dev_name, of)
+    if command_type == "edit_structure":
+        action = p.get("action")
+        scene = p.get("scene_index")
+        scene_label = " %d" % (scene + 1) if isinstance(scene, int) and not isinstance(scene, bool) else ""
+        texts = {
+            "create_track": "criando uma faixa %s" % ("de áudio" if p.get("kind") == "audio" else "MIDI"),
+            "create_scene": "criando uma cena",
+            "duplicate_track": "duplicando a faixa " + track_name,
+            "duplicate_scene": "duplicando a cena" + scene_label,
+            "duplicate_clip": "duplicando o clip" + on + slot,
+            "delete_track": "apagando a faixa " + track_name,
+            "delete_scene": "apagando a cena" + scene_label,
+            "delete_clip": "apagando o clip" + on + slot,
+            "rename_track": "renomeando a faixa %s para %s" % (track_name, p.get("name", "")),
+            "rename_scene": "renomeando a cena%s para %s" % (scene_label, p.get("name", "")),
+            "rename_clip": "renomeando um clip%s%s para %s" % (on, slot, p.get("name", "")),
+        }
+        return texts.get(action, "mexendo na estrutura do set")
+    if command_type == "set_track_routing":
+        return "mudando o roteamento" + of
+    if command_type == "set_track_mixer":
+        parts = []
+        if "volume_db" in p:
+            db = p.get("volume_db")
+            parts.append("volume %+.1f dB" % db if _status_number(db) else "volume")
+        elif "volume" in p:
+            parts.append("volume")
+        for key, label in STATUS_MIXER_FIELDS:
+            if key in p and label not in parts:
+                value = p[key]
+                parts.append(label + (" off" if value is False else ""))
+        return "mixer%s: %s" % (of, ", ".join(parts)) if parts else "mexendo no mixer" + of
+    if command_type == "batch_commands":
+        commands = p.get("commands")
+        count = _status_count(commands)
+        return "aplicando um lote de %s%s" % ("%d ações" % count if count is not None else "ações",
+                                             status_batch_summary(commands))
+    if command_type == "undo":
+        return "desfazendo a última ação"
+    if command_type == "redo":
+        return "refazendo"
+    if command_type == "start_capture":
+        return "preparando a captura da saída do Main para medir..."
+    return None
+
+
 _WAIT_FOR_TICK = object()
 
 
@@ -425,6 +784,7 @@ class DeferredOperation(object):
         self.ticks = 0
         self.end_undo = None
         self.closed = False
+        self.status_text = None   # the status-bar line shown when it started
 
     def poll(self):
         self.ticks += 1
@@ -1603,6 +1963,35 @@ class _CaptureJob(object):
         if state != self.state:
             self.state = state
             self.state_ticks = 0
+            self.announce()
+
+    def announce(self):
+        """Tell the status bar where the capture is; never raises."""
+        try:
+            state = self.state
+            kind = "progress"
+            if state == "recording":
+                text = "gravando a saída do Main para medir (%d s)..." % int(round(self.estimated_s))
+            elif state == "done":
+                clean = not self.restore["failures"]
+                kind = "done" if clean else "fail"
+                text = ("captura concluída; o set voltou ao que era" if clean
+                        else "captura concluída, mas confira o set (restauração incompleta)")
+            elif state == "failed":
+                kind = "fail"
+                text = "a captura falhou" + ("" if self.restore["rollback_complete"] is not False
+                                             else "; confira o set (restauração incompleta)")
+            else:
+                text = CAPTURE_STATUS.get(state)
+                if state == "cancelled":
+                    kind = "done"
+                elif state == "aborted":
+                    kind = "fail"
+            show = getattr(self.script, "_show_status", None)
+            if text and callable(show):
+                show(text, kind)
+        except Exception:
+            pass
 
     def warn(self, code, message):
         if all(w["code"] != code for w in self.warnings):
@@ -2196,6 +2585,9 @@ class AbletonMCP(ControlSurface):
         # Cache the song reference for easier access
         self._song = self.song()
 
+        # Status lines also go to the "Claude no Live" companion, when installed.
+        self._status_relay = StatusRelay()
+
         self._initialize_command_dispatch()
 
         # Start the socket server
@@ -2212,6 +2604,9 @@ class AbletonMCP(ControlSurface):
         self.running = False
         self._capture_disconnect()
         self._shutdown_commands()
+        relay = getattr(self, "_status_relay", None)
+        if relay is not None:
+            relay.close()
 
         # Stop the server
         if self.server:
@@ -2402,6 +2797,8 @@ class AbletonMCP(ControlSurface):
     def _advance_operation(self, request, operation):
         if request.completed.is_set() or self._command_stopped or self._client_disconnected(request.client) or _command_clock() >= request.deadline:
             request.cancel("Deferred operation cancelled")
+            if getattr(operation, "status_text", None) and not self._command_stopped:
+                self._show_status("interrompido: " + operation.status_text, "fail")
             try:
                 operation.close(failed=True)
             except Exception as error:
@@ -2415,6 +2812,8 @@ class AbletonMCP(ControlSurface):
             request.complete({"status": "success", "result": result})
         except Exception as error:
             response = self._command_error_response(request.command.get("type"), error)
+            if getattr(operation, "status_text", None):
+                self._show_status("falhou: " + operation.status_text, "fail")
             try:
                 operation.close(failed=True)
             except Exception as cleanup_error:
@@ -2562,11 +2961,83 @@ class AbletonMCP(ControlSurface):
         return command_type in SCRIPT_CAPABILITIES and not (
             command_type.startswith("get_") or command_type == "inspect_rack")
 
+    def _show_status(self, text, kind="action"):
+        """Write one line to Live's status bar (and the companion's strip); never raises.
+
+        kind: action | progress (a long job still running) | done | fail.
+        """
+        line = status_line(text)
+        if not line:
+            return
+        try:
+            self.show_message(line)
+        except Exception as error:
+            try:
+                self.log_message("Status message failed: " + str(error))
+            except Exception:
+                pass
+        relay = getattr(self, "_status_relay", None)
+        if relay is not None:
+            relay.send(text, kind)
+
+    def _status_track_label(self, params):
+        """Name of the track a command targets, or None (never raises)."""
+        try:
+            kind = params.get("track_type", "track")
+            song = self._song
+            tracks = ((song.master_track,) if kind == "master" else
+                      tuple(song.return_tracks) if kind == "return" else tuple(song.tracks))
+            index = params.get("track_index", 0)
+            if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(tracks):
+                return None
+            return capture_text(tracks[index].name, 60) or None
+        except Exception:
+            return None
+
+    def _status_device_label(self, params):
+        """(device name, parameter name) a device command targets; parts may be None."""
+        device = None
+        try:
+            kind = params.get("track_type", "track")
+            song = self._song
+            tracks = ((song.master_track,) if kind == "master" else
+                      tuple(song.return_tracks) if kind == "return" else tuple(song.tracks))
+            track = tracks[params.get("track_index", 0)]
+            path = params.get("device_path")
+            if not isinstance(path, list) or not path:
+                path = [params.get("device_index", 0)]
+            device = tuple(track.devices)[path[0]]
+            for i in range(1, len(path) - 1, 2):
+                device = tuple(tuple(device.chains)[path[i]].devices)[path[i + 1]]
+        except Exception:
+            return None
+        dev_name = capture_text(getattr(device, "name", None), 60) or None
+        param_name = None
+        index = params.get("parameter_index")
+        if isinstance(index, int) and not isinstance(index, bool):
+            try:
+                param_name = capture_text(tuple(device.parameters)[index].name, 40) or None
+            except Exception:
+                param_name = None
+        return dev_name, param_name
+
+    def _status_for(self, command_type, command):
+        """Status text for a write command; reads give None."""
+        if not self._is_mutating_command(command_type):
+            return None
+        params = command.get("params", {}) if isinstance(command, dict) else {}
+        try:
+            text = status_message(command_type, params, self._status_track_label, self._status_device_label)
+        except Exception:
+            text = None
+        return text or str(command_type).replace("_", " ")
+
     def _execute_command(self, command):
         command_type = command.get("type") if isinstance(command, dict) else None
         refusal = self._capture_refusal(command_type)
         if refusal is not None:
             return refusal
+        status = self._status_for(command_type, command)
         begin = end = None
         # batch_commands opens and closes its own undo step within one tick.
         if self._is_mutating_command(command_type) and command_type not in ("undo", "redo", "batch_commands"):
@@ -2576,15 +3047,25 @@ class AbletonMCP(ControlSurface):
         opened = False
         deferred = False
         try:
-            self._check_safety(command_type)
+            try:
+                self._check_safety(command_type)
+            except Exception:
+                if status:
+                    self._show_status("recusado pela política de segurança: " + status, "fail")
+                raise
+            if status:
+                self._show_status(status, "progress" if command_type == "start_capture" else "action")
             if callable(begin) and callable(end):
                 begin()
                 opened = True
             response = self._execute_command_body(command)
+            if status and response.get("status") != "success":
+                self._show_status("falhou: " + status, "fail")
             operation = response.get("result") if response.get("status") == "success" else None
             if isinstance(operation, DeferredOperation):
                 operation.exclusive = self._is_mutating_command(command_type)
                 operation.end_undo = end if opened else None
+                operation.status_text = status
                 deferred = True
                 return operation
             return response
