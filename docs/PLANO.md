@@ -845,3 +845,16 @@ verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
   companheiro monta `session-prompt.md` antes de cada sessão nova: `prompt-live.md` + o `SKILL.md` atual
   (sem o cabeçalho, com "Base directory for this skill: …") e passa por `--append-system-prompt-file`.
   Atualizar a skill vale para a próxima sessão. `preload_skill` no `config.json` ("" desliga). 39 testes ✓.
+- 01/12/2026: **mensagens do MCP** (pedido dele: ver o que o fork está fazendo). Remote Script
+  **1.9.0+jj.8**: cada comando escreve uma linha curta em pt-BR na barra de status do Live
+  ("◆ Claude: carregando EZdrummer 3 na faixa 3-MIDI") e manda a mesma linha por UDP ao companheiro
+  (segredo e porta lidos do `secret.txt`; sem companheiro instalado, nada é enviado). O companheiro
+  (`McpStatusProtocol`, só 127.0.0.1, datagrama assinado) pinta a linha numa **faixa colorida embaixo
+  do terminal**. Barra de status e faixa vistas funcionando no Live em 01/12 (montagem da bateria
+  AC/DC: lote de 377 notas, 7 clips, 10 marcadores em 16 ms).
+- 01/12/2026: **camadas da janela do device.** Com o Live na frente, a janela continuava *topmost*
+  (o companheiro só tirava a flag quando outro programa estava ativo), e a janela do EZdrummer 3 abria
+  por baixo do terminal. Agora a flag sai sempre (`device_slot_below`): a janela já pertence à janela
+  principal do Live, então fica acima dele, e entre ela e as janelas de plugin vale a que foi clicada
+  por último. Testado em tempo real no Live (flag tirada, o Max não a recolocou em 8 s). Falta
+  reinstalar o companheiro (`install --start` fora da árvore da sessão, depois `/resume`).
