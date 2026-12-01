@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Claude no Live</title>
+<link rel="stylesheet" href="/static/xterm.css">
+<style>
+  :root { --bg: #1e1e1e; --fg: #d4d4d4; --muted: #9d9d9d; --ok: #73c991; --warn: #e2c08d; --alert: #5a1d1d; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); overflow: hidden;
+               font: 12px/1.45 "Segoe UI", Arial, sans-serif; }
+  #term { position: absolute; inset: 0; padding: 4px 0 0 6px; }
+  /* No visible scrollbar (the mouse wheel still scrolls). Chromium 121+ honours scrollbar-width;
+     the ::-webkit rule covers older engines. */
+  .xterm .xterm-viewport { scrollbar-width: none; }
+  .xterm .xterm-viewport::-webkit-scrollbar { display: none; width: 0; height: 0; }
+  #banner { position: absolute; top: 0; right: 0; z-index: 10; display: none; padding: 2px 8px;
+            background: var(--alert); color: #fff; font-size: 11px; }
+  #status { padding: 4px 6px; }
+  #status .state { font-weight: 600; }
+  #status .ok { color: var(--ok); }
+  #status .off { color: var(--warn); }
+  #status .muted { color: var(--muted); display: block; }
+</style>
+</head>
+<body>
+<div id="banner" role="status"></div>
+<div id="term"></div>
+<div id="status" role="status"></div>
+<script id="cfg" type="application/json">__CFG__</script>
+<script src="/static/xterm.js"></script>
+<script src="/static/addon-fit.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

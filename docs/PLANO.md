@@ -487,6 +487,64 @@ Isso vira a ferramenta `maintenance_window(plano)` depois que as peças existire
 - [ ] **7.3** Atualizar a skill `ableton-live` (`abletonmcp.md`, tabela de limitações)
   e a memória.
 
+### Fase 8: Terminal dentro do Live (pedido dele em 01/12/2026)
+
+O Remote Script não desenha interface, então o caminho é um device **Max for Live**:
+`jweb` (Chromium do Max 9.0.7 que vem com o Live, Chrome 122) + **xterm.js 5.5.0** +
+websocket local + **ConPTY** (pywinpty) rodando PowerShell ou `claude` na pasta do repo.
+
+- [x] **8.0** Spike (`spikes/terminal/`, branch `fase-spike-terminal`), testado no Live real em
+  01/12. Resultado no Diário. Decisão: **viável**, com o terminal no painel em modo
+  `rendermode` **onscreen** (1) ou em janela flutuante; **nunca offscreen no painel**.
+- [x] **8.1** Pedido dele (01/12): "assim que eu abrir o Live já vem com um terminal global com a
+  sessão do claude" e, depois, "não deu pra colocar dentro do Live?" → **dentro do Live, com plano B**.
+  Código em `tools/claude_no_live/` (testes em `tests/test_claude_no_live.py`), instalado em
+  `%LOCALAPPDATA%/ableton-mcp-jj/terminal/` (`app/`, `venv/` Python 3.12 com aiohttp 3.14.5 e
+  pywinpty 3.1.2, `config.json`, `secret.txt`, `mcp-live.json`, `prompt-live.md`, `companion.log`).
+  - **`companion.py`** (atalho `Startup\Claude no Live.lnk`, `pythonw`, recusa rodar elevado):
+    guarda **uma** sessão do Claude num ConPTY (`powershell -NoExit` + `claude
+    --dangerously-skip-permissions --remote-control "Claude no Live" -n "Claude no Live"`
+    + `--mcp-config` do AbletonMCP-dev + `--append-system-prompt-file`, em `C:\WINDOWS\system32`,
+    sem elevação) e a serve em 127.0.0.1:9879 para várias telas, com buffer de 400 mil caracteres
+    reenviado a quem conecta. A sessão começa quando o Live abre e sobrevive a troca de set e a
+    fechar o Live.
+  - **Device `User Library\Claude no Live\Claude no Live.amxd`** (`device.py`), no Main do template
+    "Padrão - Piano e Guitarra" (salvo em 01/12; backup em
+    `%LOCALAPPDATA%/ableton-mcp-jj/backups/template-20261201-144404`): lê o segredo com `[text]`,
+    monta as URLs com `sprintf`; painel com o status (jweb `view=status`, cuja conexão = "o device
+    está no set") e os botões "Abrir terminal" e "Reconectar"; abre sozinho (loadbang → deferlow) a
+    janela flutuante "Claude no Live" (janela do próprio Live, jweb onscreen). O companheiro
+    posiciona a janela (lembrada por tela) e manda o tamanho em unidades lógicas para a página, que
+    devolve `termsize w h` ao patch (`prepend presentation_rect 0 0`). Não existe atributo de
+    "acompanhar a janela" no Max 9.
+  - **No lugar do painel Lessons (Help → Built-In Lessons)**, a pedido dele ("dentro do Live",
+    "lá no Help"): o Live não deixa criar painel, mas a Ajuda reserva uma faixa à direita (o arranjo
+    encolhe). A janela do device abre **sem título** (`window notitle`, `nogrow`) e o companheiro a
+    põe exatamente em cima do painel. O painel é achado numa captura da janela do Live
+    (`PrintWindow` com `PW_RENDERFULLCONTENT`, ~60 ms, mostra o Live mesmo por baixo do terminal):
+    assinatura = as faixas de separação entre painéis (cor uniforme, 15–20 px); a borda clara só
+    existe no painel com foco e desloca as bordas ~5 px (tolerância 8). Procura a cada 5 s e depois
+    de um clique no Live (≥ 1 s entre capturas). Sem o painel: volta à faixa de 32% à direita.
+    `IsLessonViewVisible`/`LessonViewWidth` ficam nas preferências (globais): aberto uma vez, volta
+    aberto; largura alargada para 541 (1218 px na TV) arrastando a divisória.
+  - Botão **Terminal** (liga/desliga) no device: desligar **esconde** a janela pelo companheiro
+    (página de status recebe `terminal 0/1` via `window.max.bindInlet` e avisa pelo websocket).
+    `pcontrol close` não serve: destrói o navegador do jweb e a janela volta preta.
+  - **Plano B** (`attach.py`, no Windows Terminal): quando o título do Live está estável há 6 s e
+    nenhum device está conectado, abre um WT "Claude no Live" que só **mostra** a mesma sessão
+    (console em modo cru, VT); fecha quando um device conecta; se ele fechar o plano B, não reabre
+    no mesmo set. Por cima do Live só enquanto o Live está ativo.
+  - Segurança: segredo por instalação no perfil dele (outras contas e serviços do PC não acessam),
+    Host conferido, Origin conferido (cliente nativo sem Origin), `frame-ancestors 'none'`, segredo
+    nunca gravado no `.als`.
+- [ ] **8.2** Conferir com a SSL ligada se o aviso periódico do device (`metro` → `maxurl`
+  `/presence`) chega. Com o áudio desligado ele não chegou (o plano B abriu 6 s depois de o device
+  sumir, sem a margem do ping); a conexão do painel cobriu sozinha.
+- [ ] **8.3** Uma conversa real controlando o Live pela janela do device (no teste só foram digitados
+  "b x" e apagados: chegaram ao Claude e o Live não reagiu).
+- [x] **8.4** ~~Encolher a janela do Live~~: resolvido melhor pelo painel Lessons (o próprio Live
+  abre espaço; nada coberto).
+
 ---
 
 ## 4. Ordem sugerida e marcos
@@ -692,3 +750,98 @@ verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
       temporary files": respondido **Leave in Place**. Sobraram ~17 MB de WAVs de teste em
       3 pastas `2026-11-30 15xxxx Temp Project`.
 
+- 01/12/2026, **spike do terminal no Live** (fase 8.0, worktree `spike-terminal`):
+  - Montagem: `spikes/terminal/server.py` (aiohttp + pywinpty, porta 9879), página xterm.js,
+    `make_device.py` gera o `Terminal Spike.amxd` (efeito de áudio que só repassa o som) com
+    2 `jweb` no painel (offscreen e onscreen) e 2 botões de janela flutuante (idem). Ferramentas
+    de teste: `keytest.py` (SendInput com scan code real), `watch_live.py` (estado do Live pela
+    9878) e `report.py` (cruza as duas coisas).
+  - Live aberto pelo Explorer (sem elevação), set Untitled do template, device no Main, sem a
+    SSL. Tempo mudado para 121 antes, para um Ctrl+Z vazado só desfazer o tempo.
+  - **Resultado (15 teclas: letras, Enter, Backspace, Esc, Ctrl+C/V/Z, espaço, Tab, setas):**
+
+    | Lugar | Chegaram à página | O Live reagiu | Ctrl+V |
+    |---|---|---|---|
+    | Painel, offscreen | **nenhuma** | **todas** ("a" = modo automação, "b" = desenho, espaço = play, Tab = Session, Ctrl+Z = desfez o tempo, Ctrl+C/V = **duplicou o device**) | — |
+    | Painel, onscreen | 15/15 | nenhuma | cola |
+    | Janela flutuante, offscreen | 15/15 | nenhuma | `^V` cru (Ctrl+Shift+V cola) |
+    | Janela flutuante, onscreen | 15/15 | nenhuma | cola |
+
+  - O relato do fórum (offscreen segura quase tudo e só vaza o espaço) **não** se confirmou
+    aqui: no painel offscreen a página nem recebe o foco.
+  - A janela flutuante é do **próprio processo do Live** (classe JUCE), não de um Max separado.
+  - `claude` no modo PTY: a tela (cores, negrito, link, seleção) aparece certa no `jweb`;
+    setas mudam a opção e Esc cancela. Só a tela de confiança da pasta foi usada (cancelada).
+  - Efeitos no set desfeitos na hora (undo do device duplicado, desenho/automação desligados,
+    view e transporte de volta); Live fechado **sem salvar**. `Log.txt` sem erro.
+  - Achado de segurança: esta sessão do Claude roda elevada; o servidor herdou isso no 1º
+    teste (PowerShell "Administrador"). Agora ele recusa rodar elevado e sobe pelo
+    `iniciar-servidor.cmd` aberto via Explorer.
+- 01/12/2026, **"Claude no Live" instalado** (fase 8.1, mesmo worktree, sem commit):
+  - `tools/terminal_companion.py install --start`: atalho em `Startup`, programa rodando como o
+    usuário comum (pythonw do `C:\Python314`). 941 testes ✓ (8 novos).
+  - Teste com uma janela de teste no lugar do Live: por cima com o "Live" ativo; atrás de um
+    programa comum e de um elevado (depois da correção: a UIPI recusava o encaixe logo abaixo da
+    janela elevada, e o terminal ficava na frente dela; agora vai para o fundo); "Live" fechado →
+    terminal fica; reaberto → reaproveitado; companheiro reiniciado → reaproveita.
+  - Teste com o Live real (sem a SSL): terminal aberto em 0,6 s, ainda no aviso de áudio, à direita
+    ([2611, 0, 1229, 2052] na TV 4K) e por cima; Live fechado sem mudanças → terminal ficou.
+  - Na TV 4K com o Live em tela cheia, os 32% da direita cobrem os cabeçalhos das faixas e o mixer:
+    ele pode arrastar/redimensionar uma vez (fica lembrado por tela). Opção futura: encolher a janela
+    do Live para dividir a tela em vez de sobrepor.
+  - O device de teste do spike foi para a Lixeira (o código continua em `spikes/terminal/`).
+- 01/12/2026, **"Claude no Live" dentro do Live, com plano B** (fase 8.1, mesmo worktree, sem commit):
+  - Instalado (`companion.py install --start`), 955 testes ✓ (22 novos). Proteções conferidas no
+    servidor real: sem segredo, segredo errado, host falso, iframe e origem falsa → 403.
+  - Live aberto sem o device no template → sessão aberta junto (pid novo) → plano B em 29 s (6 s
+    depois de o set carregar), mesma tela do Claude. Device carregado no Main pelo MCP → painel
+    "sessão ativa", janela flutuante aberta sozinha e encaixada, **mesma sessão** (mesmo link do
+    remote-control), plano B fechado sozinho. "b", espaço e "x" chegaram ao prompt; o Live não reagiu.
+  - Template salvo com o device: File → Save Live Set As Default Set… (em 4K: File em (45,139), item
+    em (252,844)) gravou `Untitled.als`; renomeado no browser para "Padrão - Piano e Guitarra.als"
+    (o original foi antes para o backup). Conferido: mesmas faixas, devices e tempo, + o device.
+    Na reabertura o Log confirmou `TryToLoadTemplate … Padrão - Piano e Guitarra.als`.
+  - Reaberto o Live: device e janela vieram sozinhos, com a **conversa de antes** (a sessão ficou viva
+    com o Live fechado). Troca para o set de fábrica (sem device) → plano B em 6 s; volta ao template
+    → plano B fechou e a janela do device voltou.
+  - Armadilha: `Get-Process … .CloseMainWindow()` pegou a **janela flutuante do device** como janela
+    principal do Live e fechou só ela. Fechar o Live mandando WM_CLOSE à janela de classe
+    `Ableton Live Window Class` com título "… - Ableton Live 12 Suite". Fechar a janela do device
+    não derruba a página (o painel seguiu "1 tela aberta").
+- 01/12/2026, **terminal no lugar do painel Lessons** (8.1, sem commit, 960 testes ✓):
+  - Ele mostrou a Arrangement e pediu o terminal "dentro do Live", "lá no Help". O painel da Ajuda
+    não roda página (lições são `.txt` + `.png`), mas reserva a faixa da direita: o terminal fica em
+    cima dele, sem título, e o arranjo e os cabeçalhos das faixas continuam todos visíveis.
+  - 1ª detecção usava a borda clara e falhou 5 s depois: ela é só o **foco**. A versão final usa as
+    faixas de separação; conferida em capturas com e sem foco ((3201,209,631,1783) e (3206,211,621,1779)).
+  - Divisória arrastada de 3187 para 2590 → painel em [2600,253,1218,1777]; o companheiro seguiu
+    sozinho ao soltar o mouse. Live fechado → `LessonViewWidth` 541; reaberto → tudo no lugar.
+  - "b", espaço, "x" na janela sem título: chegaram ao Claude; o Live não reagiu.
+  - Botão Terminal: 1ª versão (`pcontrol close`) voltava preta; corrigido escondendo pelo companheiro.
+    Desligado mostra o painel Lessons de verdade; ligado volta com a conversa.
+  - Como abrir a Ajuda pela tela (4K): Help em (804,139) → Built-In Lessons em (924,187).
+- 01/12/2026, **fechar e atalho** (pedido dele: "e se eu quiser fechar?" → "pode fazer os dois"; 970 testes ✓):
+  - O terminal começa **abaixo da barra "Live 12 Lessons"** (`find_content_top`: 1ª faixa de ≥ 12 linhas
+    da mesma cor no topo do painel; linha 248 nas duas capturas), então o X da Ajuda fica clicável.
+    Clicar no X fecha a Ajuda e o terminal some junto (`lessons_decision`: painel visto e depois
+    ausente em 2 buscas = ele fechou; botão Terminal desliga; o painel do device mostra "Ajuda fechada").
+  - **Ctrl+Alt+C** (registrado só enquanto o Live ou o plano B está na frente, `RegisterHotKey` numa
+    thread própria) liga/desliga; se a Ajuda estiver fechada, reabre pelo **menu nativo do Live**
+    (`GetMenu` → Help → item "Built-In Lessons" → `WM_COMMAND`, sem foco nem teclas; Alt+H/Enter
+    fica de reserva). Testado no Live dele aberto (set "Untitled*" dele intocado): esconder/mostrar,
+    fechar pelo X, reabrir em 0,3 s.
+  - O botão Terminal do device acompanha (status → `window.max.outlet("terminalstate")` →
+    `prepend set`); os botões viraram parâmetros ocultos (`parameter_invisible` 2: sem automação,
+    sem undo, não salvos no set).
+  - **Corrigido:** a janela do device (opção `float` do Max) ficava sempre no topo, por cima de
+    qualquer programa. Agora o companheiro a prende à janela principal do Live (GWLP_HWNDPARENT) e
+    tira o topmost quando outro programa está ativo.
+  - Descoberto: o Live recarregou o device do set aberto sozinho quando o `.amxd` mudou no disco.
+- 01/12/2026: barra de rolagem do terminal escondida (`scrollbar-width: none` + `::-webkit-scrollbar`
+  no `.xterm-viewport`; a roda do mouse continua rolando). Aplicado sem reiniciar a sessão: copiado o
+  `index.html` para `app/web/` e recarregada a página pelo botão Reconectar do device.
+- 01/12/2026: **skill `ableton-live` pré-carregada** na sessão (pedido dele). O CLI não tem opção de
+  pré-carregar skill; em vez de abrir a sessão com `/ableton-live` (gastaria um turno a cada Live), o
+  companheiro monta `session-prompt.md` antes de cada sessão nova: `prompt-live.md` + o `SKILL.md` atual
+  (sem o cabeçalho, com "Base directory for this skill: …") e passa por `--append-system-prompt-file`.
+  Atualizar a skill vale para a próxima sessão. `preload_skill` no `config.json` ("" desliga). 39 testes ✓.
