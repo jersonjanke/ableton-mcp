@@ -31,6 +31,8 @@
 
   // ------------------------------------------------------------------ status view
   if (kind === "status") {
+    const strip = document.getElementById("mcp");
+    if (strip) strip.remove();   // the MCP strip belongs to the terminal window only
     const el = document.getElementById("status");
     function show(state, cls, detail) {
       el.textContent = "";
@@ -87,6 +89,32 @@
   const banner = document.getElementById("banner");
   let ws = null;
 
+  // ---- MCP strip: coloured while the Remote Script works, muted afterwards (keeps the last line).
+  const MCP_HOLD_MS = 6000;          // action / done / fail stay coloured this long
+  const MCP_PROGRESS_MS = 120000;    // a long job (capture) stays coloured until its next line, at most this
+  const strip = document.getElementById("mcp");
+  const stripText = strip.querySelector(".text");
+  const stripTime = strip.querySelector(".time");
+  let stripTimer = null;
+  function clock(ms) {
+    const d = new Date(ms);
+    return [d.getHours(), d.getMinutes(), d.getSeconds()].map(function (n) { return String(n).padStart(2, "0"); }).join(":");
+  }
+  function showMcp(status, serverNow) {
+    if (!status || typeof status.text !== "string") return;
+    const kinds = ["action", "progress", "done", "fail"];
+    const k = kinds.indexOf(status.kind) >= 0 ? status.kind : "action";
+    // The line's age, measured on the companion's clock, so a stale line replayed on reconnect stays muted.
+    const age = typeof status.at === "number" && typeof serverNow === "number" ? Math.max(0, (serverNow - status.at) * 1000) : 0;
+    const hold = (k === "progress" ? MCP_PROGRESS_MS : MCP_HOLD_MS) - age;
+    stripText.textContent = status.text;
+    stripText.title = status.text;
+    stripTime.textContent = clock(Date.now() - age);
+    if (stripTimer) clearTimeout(stripTimer);
+    strip.className = hold > 0 ? k : "";
+    if (hold > 0) stripTimer = setTimeout(function () { strip.className = ""; }, hold);
+  }
+
   function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
   function sendSize() {
     try { fit.fit(); } catch (err) { /* zero-sized while the window opens */ }
@@ -130,6 +158,7 @@
         let c;
         try { c = JSON.parse(data.slice(1)); } catch (err) { return; }
         if (c.termsize) toMax("termsize", c.termsize[0], c.termsize[1]);
+        if (c.mcp) showMcp(c.mcp, c.now);
         return;
       }
       term.write(data);

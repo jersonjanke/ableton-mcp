@@ -5,10 +5,27 @@
 <title>Claude no Live</title>
 <link rel="stylesheet" href="/static/xterm.css">
 <style>
-  :root { --bg: #1e1e1e; --fg: #d4d4d4; --muted: #9d9d9d; --ok: #73c991; --warn: #e2c08d; --alert: #5a1d1d; }
+  :root { --bg: #1e1e1e; --fg: #d4d4d4; --muted: #9d9d9d; --ok: #73c991; --warn: #e2c08d; --alert: #5a1d1d;
+          --mcp: #d97757; --mcp-ink: #1e1e1e; --mcp-idle: #252526; --mcp-fail: #d9534f; --strip: 22px; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); overflow: hidden;
                font: 12px/1.45 "Segoe UI", Arial, sans-serif; }
-  #term { position: absolute; inset: 0; padding: 4px 0 0 6px; }
+  #term { position: absolute; top: 0; right: 0; bottom: var(--strip); left: 0; padding: 4px 0 0 6px; }
+  /* What the MCP (AbletonMCP_JJ) is doing: always there, one line, coloured while something happens. */
+  #mcp { position: absolute; left: 0; right: 0; bottom: 0; height: var(--strip); box-sizing: border-box;
+         display: flex; align-items: center; gap: 8px; padding: 0 10px; white-space: nowrap; overflow: hidden;
+         background: var(--mcp-idle); color: var(--muted); border-top: 1px solid #333;
+         transition: background-color .35s ease, color .35s ease; }
+  #mcp .dot { color: var(--mcp); font-size: 11px; }
+  #mcp .label { font-weight: 600; letter-spacing: .04em; }
+  #mcp .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  #mcp .time { font-variant-numeric: tabular-nums; opacity: .8; }
+  #mcp.action, #mcp.progress { background: var(--mcp); color: var(--mcp-ink); border-top-color: var(--mcp); }
+  #mcp.done { background: var(--ok); color: var(--mcp-ink); border-top-color: var(--ok); }
+  #mcp.fail { background: var(--mcp-fail); color: #fff; border-top-color: var(--mcp-fail); }
+  #mcp.action .dot, #mcp.progress .dot, #mcp.done .dot, #mcp.fail .dot { color: inherit; }
+  #mcp.progress .dot { animation: mcp-pulse 1s ease-in-out infinite; }
+  @keyframes mcp-pulse { 50% { opacity: .25; } }
+  @media (prefers-reduced-motion: reduce) { #mcp, #mcp .dot { transition: none; animation: none; } }
   /* No visible scrollbar (the mouse wheel still scrolls). Chromium 121+ honours scrollbar-width;
      the ::-webkit rule covers older engines. */
   .xterm .xterm-viewport { scrollbar-width: none; }
@@ -25,6 +42,7 @@
 <body>
 <div id="banner" role="status"></div>
 <div id="term"></div>
+<div id="mcp" role="status" aria-live="polite"><span class="dot">◆</span><span class="label">MCP</span><span class="text">nenhuma ação ainda</span><span class="time"></span></div>
 <div id="status" role="status"></div>
 <script id="cfg" type="application/json">__CFG__</script>
 <script src="/static/xterm.js"></script>

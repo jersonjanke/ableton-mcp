@@ -303,3 +303,82 @@ def test_amxd_roundtrip(dev, tmp_path):
     raw = path.read_bytes()
     assert raw[:12] == b"ampf\x04\x00\x00\x00aaaa" and raw.endswith(b"\n\x00")
     assert dev.read_amxd(path) == doc
+
+
+# ------------------------------------------------------------------ MCP strip (status lines from the Remote Script)
+SECRET = "k" + "0123456789abcdef" * 3
+
+
+def _datagram(**fields):
+    import json
+    message = {"k": SECRET, "v": 1, "text": "carregando Piano V3 na faixa Piano Cristalino", "kind": "action"}
+    message.update(fields)
+    return json.dumps(message, ensure_ascii=False).encode("utf-8")
+
+
+def test_mcp_status_accepts_the_remote_script_datagram(cnl):
+    status = cnl.parse_mcp_status(_datagram(text="mixer da faixa  Main:\nvolume -6.0 dB", kind="progress"), SECRET, 12.5)
+    assert status == {"text": "mixer da faixa Main: volume -6.0 dB", "kind": "progress", "at": 12.5}
+    assert cnl.parse_mcp_status(_datagram(kind="weird"), SECRET, 0)["kind"] == "action"
+    assert cnl.parse_mcp_status(_datagram(text="x" * 5000), SECRET, 0) is None   # over 4 KiB
+
+
+@pytest.mark.parametrize("data", [
+    b"", b"not json", b"[1, 2]", "é".encode("latin-1"),
+    _datagram(k="k" + "f" * 48), _datagram(k=None), _datagram(v=2), _datagram(text=""), _datagram(text="   "),
+    _datagram(text=42), b"{" + b" " * 5000 + b"}",
+])
+def test_mcp_status_drops_anything_else(cnl, data):
+    assert cnl.parse_mcp_status(data, SECRET, 0) is None
+
+
+def test_mcp_status_text_is_capped(cnl):
+    status = cnl.parse_mcp_status(_datagram(text="y" * 1000), SECRET, 0)
+    assert len(status["text"]) == cnl.MCP_STATUS_MAX_TEXT
+
+
+def _hub(cnl):
+    import logging
+    hub = cnl.Hub(cnl.merged_config({}), Path("."), SECRET, logging.getLogger("test"))
+    return hub
+
+
+class _Queue:
+    def __init__(self):
+        self.items = []
+
+    def put_nowait(self, item):
+        self.items.append(item)
+
+
+def test_mcp_status_reaches_terminal_windows_only(cnl):
+    import json
+    hub = _hub(cnl)
+    viewers = {kind: type("V", (), {"kind": kind, "queue": _Queue()})() for kind in ("terminal", "status", "attach")}
+    hub.viewers = {id(v): v for v in viewers.values()}
+    hub._on_mcp_status({"text": "dando play", "kind": "action", "at": 1.0})
+    frame, = viewers["terminal"].queue.items
+    assert frame.startswith(cnl.CONTROL_PREFIX)
+    body = json.loads(frame[1:])
+    assert body["mcp"] == {"text": "dando play", "kind": "action", "at": 1.0} and isinstance(body["now"], float)
+    assert viewers["status"].queue.items == [] and viewers["attach"].queue.items == []
+    assert hub.mcp_status["text"] == "dando play"
+
+
+def test_mcp_datagrams_only_from_localhost_with_the_secret(cnl):
+    hub = _hub(cnl)
+    seen = []
+    hub._on_mcp_status = seen.append
+    proto = cnl.McpStatusProtocol(hub)
+    proto.datagram_received(_datagram(), ("192.168.1.12", 5000))
+    proto.datagram_received(_datagram(k="k" + "e" * 48), ("127.0.0.1", 5000))
+    proto.datagram_received(_datagram(text="dando play"), ("127.0.0.1", 5000))
+    assert [s["text"] for s in seen] == ["dando play"]
+    proto.error_received(OSError("port unreachable"))   # must not raise
+
+
+def test_page_has_the_strip_and_the_script_handles_it():
+    html = (TOOL / "web" / "index.html").read_text(encoding="utf-8")
+    js = (TOOL / "web" / "app.js").read_text(encoding="utf-8")
+    assert 'id="mcp"' in html and "--mcp: #d97757" in html and "◆" in html
+    assert "if (c.mcp) showMcp(c.mcp, c.now);" in js and 'strip.remove()' in js

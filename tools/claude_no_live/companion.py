@@ -63,6 +63,11 @@ LESSON_TOLERANCE = 8            # px; Live's focus outline shifts the panel edge
 PRESENCE_TTL_SECONDS = 6.0      # device ping older than this = device gone
 BUFFER_CHARS = 400_000
 CONTROL_PREFIX = "\x00"         # frames starting with NUL are JSON control messages, not terminal output
+# What the AbletonMCP_JJ Remote Script is doing arrives as UDP datagrams on the same port number
+# (see status_relay_payload in its __init__.py) and is painted in a strip under the terminal.
+MCP_STATUS_KINDS = ("action", "progress", "done", "fail")
+MCP_STATUS_MAX_BYTES = 4096
+MCP_STATUS_MAX_TEXT = 300
 
 SESSION_ENV = {
     "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_CHILD_SESSION",
@@ -179,6 +184,26 @@ def child_env(environ: dict) -> dict:
 
 def key_ok(given: str | None, secret: str) -> bool:
     return bool(given) and bool(secret) and hmac.compare_digest(str(given), secret)
+
+
+def parse_mcp_status(data: bytes, secret: str, now: float) -> dict | None:
+    """One datagram from the Remote Script -> {"text", "kind", "at"}, or None when it is not ours."""
+    if not isinstance(data, (bytes, bytearray)) or not data or len(data) > MCP_STATUS_MAX_BYTES:
+        return None
+    try:
+        message = json.loads(bytes(data).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(message, dict) or message.get("v") != 1 or not key_ok(message.get("k"), secret):
+        return None
+    text = message.get("text")
+    if not isinstance(text, str):
+        return None
+    text = " ".join(text.split())[:MCP_STATUS_MAX_TEXT]
+    if not text:
+        return None
+    kind = message.get("kind")
+    return {"text": text, "kind": kind if kind in MCP_STATUS_KINDS else "action", "at": now}
 
 
 def host_ok(host: str | None, port: int) -> bool:
@@ -680,6 +705,23 @@ class Viewer:
         self.size: tuple[int, int] | None = None
 
 
+class McpStatusProtocol(asyncio.DatagramProtocol):
+    """Status lines from the Remote Script (127.0.0.1 only); anything else is dropped."""
+
+    def __init__(self, hub: "Hub") -> None:
+        self.hub = hub
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        if not addr or addr[0] != "127.0.0.1":
+            return
+        status = parse_mcp_status(data, self.hub.secret, time.time())
+        if status is not None:
+            self.hub._on_mcp_status(status)
+
+    def error_received(self, exc) -> None:  # e.g. ICMP port unreachable echoed back on Windows
+        pass
+
+
 class Hub:
     """The global session and the local server that shows it (runs on its own thread/loop)."""
 
@@ -699,6 +741,7 @@ class Hub:
         self.termsize: tuple[int, int] | None = None
         self.device_visible = True      # the device's "Terminal" button / Ctrl+Alt+C
         self.lessons_open = True        # Lessons panel found (for the device's status line)
+        self.mcp_status: dict | None = None   # last line from the Remote Script (strip under the terminal)
 
     # ---- called from the window thread
     def start(self) -> bool:
@@ -753,6 +796,11 @@ class Hub:
             self.log.error(self.error)
             self.ready.set()
             return
+        try:
+            self.loop.run_until_complete(self.loop.create_datagram_endpoint(
+                lambda: McpStatusProtocol(self), local_addr=("127.0.0.1", self.port)))
+        except OSError as error:
+            self.log.warning("sem a faixa do MCP: UDP %s indisponível (%s)", self.port, error)
         self.ready.set()
         self.log.info("servidor em 127.0.0.1:%s", self.port)
         self.loop.run_forever()
@@ -825,6 +873,8 @@ class Hub:
                 viewer.queue.put_nowait(snapshot)
             if kind == "terminal" and self.termsize:
                 viewer.queue.put_nowait(CONTROL_PREFIX + json.dumps({"termsize": list(self.termsize)}))
+            if kind == "terminal" and self.mcp_status:
+                viewer.queue.put_nowait(self._mcp_frame())
             self.active = vid
             self._push_status()
         self.log.info("tela conectada (%s); telas: %s", kind, len(self.viewers))
@@ -959,6 +1009,16 @@ class Hub:
     def _set_termsize(self, size: tuple[int, int]) -> None:
         self.termsize = size
         frame = CONTROL_PREFIX + json.dumps({"termsize": list(size)})
+        for viewer in list(self.viewers.values()):
+            if viewer.kind == "terminal":
+                viewer.queue.put_nowait(frame)
+
+    def _mcp_frame(self) -> str:
+        return CONTROL_PREFIX + json.dumps({"mcp": self.mcp_status, "now": time.time()}, ensure_ascii=False)
+
+    def _on_mcp_status(self, status: dict) -> None:
+        self.mcp_status = status
+        frame = self._mcp_frame()
         for viewer in list(self.viewers.values()):
             if viewer.kind == "terminal":
                 viewer.queue.put_nowait(frame)
