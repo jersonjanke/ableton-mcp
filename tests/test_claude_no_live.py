@@ -241,6 +241,165 @@ def test_rejects_tiny_or_broken_captures(cnl):
     assert cnl.find_lesson_panel(bytes(300 * 300 * 4), 300, 300) is None   # all black
 
 
+def test_a_capture_that_cannot_tell_is_not_a_closed_panel(cnl):
+    # Live minimized: Windows reports a ~160x28 window; blank images (black remote screen, one gray)
+    assert not cnl.capture_readable(bytes(160 * 28 * 4), 160, 28)
+    assert not cnl.capture_readable(b"", 0, 0)
+    assert not cnl.capture_readable(bytes(300 * 300 * 4), 300, 300)
+    assert not cnl.capture_readable(bytes((54, 54, 54, 255)) * (300 * 300), 300, 300)
+    # a real picture of Live answers, with or without the panel
+    assert cnl.capture_readable(*_live_capture())
+    assert cnl.capture_readable(*_live_capture(lessons=False))
+
+
+# ------------------------------------------------------------------ device window over time
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class _FakeHub:
+    def __init__(self, *_args):
+        self.device_visible = True
+        self.lessons_open = True
+
+    def ensure_session(self):
+        pass
+
+    def device_present(self, _now):
+        return True                     # the device's panel is connected
+
+    def set_termsize(self, _size):
+        pass
+
+    def set_device_visible(self, visible):
+        self.device_visible = visible
+
+    def set_lessons(self, open_):
+        self.lessons_open = open_
+
+
+class _FakeDesktop:
+    """Just enough of Win32 for Companion.tick: Live (hwnd 1) and the device's window (hwnd 2),
+    owned by Live, so Windows hides it while Live is minimized and shows it again on restore."""
+    LIVE, DEVICE, OTHER, PID = 1, 2, 50, 100
+
+    def __init__(self, cnl, with_panel, without_panel):
+        self.cnl = cnl
+        self.shots = {True: with_panel, False: without_panel}
+        self.minimized = False
+        self.lessons = True
+        self.shown = {self.DEVICE: True}
+        self.rects = {self.DEVICE: [0, 0, 10, 10]}
+        self.owners = {}
+
+    def set_minimized(self, on):
+        self.minimized = on
+        self.shown[self.DEVICE] = not on
+
+    def top_windows(self):
+        found = [(self.LIVE, self.cnl.LIVE_CLASS, "Set - Ableton Live 12 Suite", self.PID)]
+        if self.shown[self.DEVICE]:
+            found.append((self.DEVICE, "JUCE_1", "Claude no Live", self.PID))
+        return found
+
+    def pid(self, _hwnd):
+        return self.PID
+
+    def rect(self, hwnd):
+        if hwnd == self.LIVE:
+            return [-32000, -32000, 160, 28] if self.minimized else [0, 0, 1000, 600]
+        return list(self.rects[hwnd])
+
+    def iconic(self, hwnd):
+        return hwnd == self.LIVE and self.minimized
+
+    def capture(self, hwnd):
+        if self.minimized:
+            return bytes(160 * 28 * 4), 160, 28
+        return self.shots[self.lessons]
+
+    def foreground(self):
+        return (self.OTHER, 7) if self.minimized else (self.LIVE, self.PID)
+
+    def lbutton_down(self):
+        return False
+
+    def alive(self, hwnd):
+        return bool(hwnd)
+
+    def visible(self, hwnd):
+        return self.shown.get(hwnd, False)
+
+    def show(self, hwnd, on):
+        self.shown[hwnd] = on
+
+    def place(self, hwnd, rect):
+        self.rects[hwnd], self.shown[hwnd] = list(rect), True
+
+    def owner(self, hwnd):
+        return self.owners.get(hwnd, 0)
+
+    def set_owner(self, hwnd, owner):
+        self.owners[hwnd] = owner
+
+    def is_topmost(self, _hwnd):
+        return False
+
+    def client_logical(self, _hwnd):
+        return 100, 100
+
+
+@pytest.fixture(scope="module")
+def live_shots():
+    return _live_capture(), _live_capture(lessons=False)
+
+
+@pytest.fixture
+def desk(cnl, live_shots, monkeypatch, tmp_path):
+    desktop = _FakeDesktop(cnl, *live_shots)
+    clock = _Clock()
+    monkeypatch.setattr(cnl, "Win32", lambda: desktop)
+    monkeypatch.setattr(cnl, "Hub", _FakeHub)
+    monkeypatch.setattr(cnl, "time", clock)
+    companion = cnl.Companion(tmp_path)
+
+    def run(seconds):
+        for _ in range(int(seconds / cnl.POLL_SECONDS)):
+            companion.tick()
+            clock.sleep(cnl.POLL_SECONDS)
+
+    run(3)
+    assert desktop.shown[desktop.DEVICE] and companion.lesson_content is not None
+    return desktop, companion, run
+
+
+def test_terminal_comes_back_after_live_is_minimized(desk):
+    desktop, companion, run = desk
+    panel = list(companion.lesson_content)
+    desktop.set_minimized(True)
+    run(12)                                       # several detections would have run meanwhile
+    assert companion.hub.device_visible           # not taken for "he closed Help"
+    assert not desktop.shown[desktop.DEVICE]
+    desktop.set_minimized(False)
+    run(3)
+    assert companion.hub.device_visible and desktop.shown[desktop.DEVICE]
+    assert desktop.rects[desktop.DEVICE] == panel
+
+
+def test_closing_help_still_turns_the_terminal_off(desk):
+    desktop, companion, run = desk
+    desktop.lessons = False                       # X of the Help panel
+    run(4)
+    assert not companion.hub.device_visible and not desktop.shown[desktop.DEVICE]
+
+
 # ------------------------------------------------------------------ device
 def _all_patchers(patcher):
     yield patcher

@@ -60,6 +60,7 @@ DEVICE_GRACE_SECONDS = 6.0      # Live set loaded this long and no device -> pla
 LESSON_RECHECK_SECONDS = 5.0    # look for the Lessons panel at least this often while a terminal is shown
 LESSON_MIN_INTERVAL = 1.0       # ...and at most this often after a click or a resize
 LESSON_TOLERANCE = 8            # px; Live's focus outline shifts the panel edges by ~5 px
+LESSON_RESTORE_GRACE = 1.0      # s after Live comes back from minimized before looking at the panel
 PRESENCE_TTL_SECONDS = 6.0      # device ping older than this = device gone
 BUFFER_CHARS = 400_000
 CONTROL_PREFIX = "\x00"         # frames starting with NUL are JSON control messages, not terminal output
@@ -275,6 +276,20 @@ def plan_b_action(*, live_ready_for: float | None, device_present: bool, device_
             and not wt_open and not dismissed):
         return "open"
     return None
+
+
+def capture_readable(px: bytes, w: int, h: int) -> bool:
+    """Whether a capture of Live's window can tell if the Lessons panel is there.
+
+    Not when Live is minimized (Windows reports a ~160x28 window) or when the image is blank (one
+    color everywhere, e.g. black under a remote session without a monitor). Such a capture must
+    not count as "he closed Help", or the terminal goes off and stays off when Live comes back.
+    """
+    if w < 200 or h < 200 or len(px) < w * h * 4:
+        return False
+    first = px[0:3]
+    step = max(1, (w * h) // 997)        # ~1000 pixels spread over the image
+    return any(px[k * 4:k * 4 + 3] != first for k in range(0, w * h, step))
 
 
 def find_lesson_panel(px: bytes, w: int, h: int) -> tuple[int, int, int, int] | None:
@@ -598,6 +613,9 @@ class Win32:
 
     def lbutton_down(self) -> bool:
         return bool(self.user32.GetAsyncKeyState(0x01) & 0x8000)
+
+    def iconic(self, hwnd) -> bool:
+        return bool(self.user32.IsIconic(hwnd))
 
     def iconic_or_zoomed(self, hwnd) -> bool:
         return bool(self.user32.IsIconic(hwnd) or self.user32.IsZoomed(hwnd))
@@ -1088,6 +1106,9 @@ class Companion:
         self.help_attempt = -1e9
         self.wt_hidden = False
         self.hotkey: Hotkey | None = None
+        self.live_iconic = False       # Live minimized: nothing to detect, the terminal goes and comes with it
+        self.restored_at = -1e9        # when Live came back from minimized (it repaints first)
+        self.capture_blind = False     # last capture could not tell (logged once)
 
     def save_config(self) -> None:
         write_json(self.base / "config.json", self.cfg)
@@ -1162,12 +1183,24 @@ class Companion:
         if self.mouse_down and not down and self.w.foreground()[1] == self.live_pid:
             self.lesson_dirty = True
         self.mouse_down = down
+        if now - self.restored_at < LESSON_RESTORE_GRACE:
+            self.lesson_dirty = True               # just back from minimized: let Live repaint
+            return
         due = now - self.lesson_at >= LESSON_RECHECK_SECONDS
         if not (due or (self.lesson_dirty and now - self.lesson_at >= LESSON_MIN_INTERVAL)):
             return
         self.lesson_at, self.lesson_dirty = now, False
         shot = self.w.capture(live)
-        found = find_lesson_panel(*shot) if shot else None
+        if not shot or not capture_readable(*shot):
+            # Can't tell (minimized, blank image): keep what we knew and look again soon.
+            if not self.capture_blind:
+                self.capture_blind = True
+                self.log.info("captura do Live ilegível (%s): mantenho o terminal como está",
+                              f"{shot[1]}x{shot[2]}" if shot else "falhou")
+            self.lesson_dirty = True
+            return
+        self.capture_blind = False
+        found = find_lesson_panel(*shot)
         if found:
             content_top = find_content_top(shot[0], shot[1], shot[2], found)
             lesson = [rect[0] + found[0], rect[1] + found[1], found[2], found[3]]
@@ -1286,8 +1319,16 @@ class Companion:
             if title != self.live_title:
                 self.live_title, self.title_since, self.wt_dismissed = title, now, False
                 self.lesson_checked, self.lesson_dirty = False, True
+            iconic = self.w.iconic(live)
+            if iconic != self.live_iconic:
+                self.live_iconic = iconic
+                if iconic:
+                    self.log.info("Live minimizado: o terminal sai junto e volta com ele")
+                else:
+                    self.restored_at, self.lesson_dirty = now, True
+                    self.log.info("Live restaurado")
         elif self.live_open and now - self.live_seen > LIVE_GONE_SECONDS:
-            self.live_open, self.live_title = False, ""
+            self.live_open, self.live_title, self.live_iconic = False, "", False
             self.lesson = self.lesson_content = self.live_rect = None
             self.lesson_dirty, self.lesson_seen, self.lesson_absent = True, False, 0
             self.lesson_lost = self.lesson_checked = False
@@ -1299,7 +1340,7 @@ class Companion:
         device = self.find_device(windows) if self.live_open else 0
         if not device and self.device and self.w.alive(self.device) and not self.w.visible(self.device):
             device = self.device                       # hidden by us: keep following it
-        if live and (self.wt or device or self.launch_deadline):
+        if live and not self.live_iconic and (self.wt or device or self.launch_deadline):
             self.refresh_lesson(live, now)
 
         # Ctrl+Alt+C, only while Live or the plan B window is the active app
@@ -1360,6 +1401,12 @@ class Companion:
         if device != self.device:
             self.device, self.device_seen, self.device_target = device, now, None
         if not self.device:
+            return
+        if self.live_iconic:
+            # Windows hides Live's owned windows while it is minimized and shows them on restore.
+            # Nothing else to decide meanwhile: above all, do not take it for "Help was closed".
+            if self.w.visible(self.device):
+                self.w.show(self.device, False)
             return
         show, visible, open_help = lessons_decision(
             visible=self.hub.device_visible, lesson=self.lesson is not None, lost=self.lesson_lost,

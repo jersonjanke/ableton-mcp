@@ -858,3 +858,14 @@ verificadas, **46 existem e 3 faltam**. Resultado bruto no scratchpad da sessão
   principal do Live, então fica acima dele, e entre ela e as janelas de plugin vale a que foi clicada
   por último. Testado em tempo real no Live (flag tirada, o Max não a recolocou em 8 s). Falta
   reinstalar o companheiro (`install --start` fora da árvore da sessão, depois `/resume`).
+- 17/12/2026: **terminal sumia ao minimizar o Live** (relato dele). Com o Live minimizado, o Windows
+  informa a janela com ~160×28 px; a captura não achava o painel Lessons, duas leituras seguidas viravam
+  "Ajuda fechada" e o companheiro desligava o terminal (`device_visible = False`). Ao restaurar, o painel
+  voltava, mas o terminal continuava desligado até Ctrl+Alt+C (log de 17/12, 16:53 e 18:02). Corrigido:
+  com o Live minimizado (`IsIconic`) o companheiro não procura o painel nem mexe na janela do device
+  (o Windows esconde e mostra as janelas que pertencem ao Live); ao restaurar, espera 1 s
+  (`LESSON_RESTORE_GRACE`) para o Live redesenhar; captura que não diz nada (pequena demais ou de uma cor
+  só, como a tela preta do acesso remoto) não conta como Ajuda fechada (`capture_readable`). Fechar a
+  Ajuda pelo X continua desligando o terminal. 3 testes novos (um simula minimizar e voltar com o
+  `tick` real e falha no código antigo); 1029 ✓ / 2 pulados. Companheiro reinstalado em 17/12 (a
+  correção das camadas de 01/12 já estava instalada).
