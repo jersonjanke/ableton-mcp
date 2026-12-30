@@ -442,6 +442,7 @@ KNOWN_TYPE_HASHES: dict[str, dict[str, str]] = {
         "AudioInOutData": "75fcb7f8904a",
         "PrefAudioDevice": "3c894c37c8d7",
         "RecordManagerPrefs": "d9697b1be381",
+        "PluginManager": "909ccaf0912f",
         "RemoteableBool": "ec43fd9298b8",
         "RemoteableInt": "b641c6b22e84",
         "RemoteableEnum": "75973e1dcaee",

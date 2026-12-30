@@ -196,15 +196,16 @@ def _shm(db: Path) -> Path:
 
 
 def create_backup(files: Iterable[Path | str], operation: str, *, root: Path | str | None = None,
-                  now: datetime.datetime | None = None, extra: dict[str, Any] | None = None) -> Path:
-    """Copy ``files`` into a new ``organizar-<stamp>`` folder with a verified manifest.
+                  now: datetime.datetime | None = None, extra: dict[str, Any] | None = None,
+                  prefix: str = BACKUP_PREFIX) -> Path:
+    """Copy ``files`` into a new ``<prefix>-<stamp>`` folder with a verified manifest.
 
     Missing files are recorded as ``absent`` (a restore deletes them again). ``extra``
     adds informational keys to the manifest.
     """
     root = Path(root) if root else backup_root()
     now = now or datetime.datetime.now()
-    base = f"{BACKUP_PREFIX}-{now:%Y%m%d-%H%M%S}"
+    base = f"{prefix}-{now:%Y%m%d-%H%M%S}"
     folder, suffix = root / base, 2
     while folder.exists():
         folder, suffix = root / f"{base}-{suffix}", suffix + 1

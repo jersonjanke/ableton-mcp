@@ -372,7 +372,10 @@ conferidos em 30/11/2026:
       conferir na tela, fechar e reler;
     - depois, uma string de tamanho diferente.
     - Se o Live recusar ou zerar as preferências: restaurar o backup e registrar aqui.
-  - **c) Escritor** (M), só se o b passar:
+  - **c) Escritor: feito em 30/12/2026** (`prefs_writer.py`; `set_live_preferences` e
+    `restore_live_preferences`), testado em arquivos sintéticos e numa cópia do real. **Falta** a 1ª
+    gravação valendo, com o Live fechado, e conferir na tela. Fora da lista por enquanto: tema, formato e
+    bit depth de gravação e warp padrão (números dos enums não conferidos). Plano original:
     - `set_live_preferences({campo: valor})` com **lista permitida** (portas MIDI
       Track/Sync/Remote, Exclusive Arm/Solo, count-in, metrônomo, formato e bit depth de
       gravação, warp padrão, tema, escala da interface, transporte com record…);
@@ -386,6 +389,15 @@ conferidos em 30/11/2026:
   - Em tempo real (Live aberto) continua valendo só o que a LOM expõe: mostrar/ocultar
     browser, detail etc. (`Application.View`), seleção e configurações da música,
     roteamento MIDI por faixa.
+- [x] **3B.5 `get_audio_status` e `reconnect_audio` (30/12/2026): testado no Live.**
+  - Estado lido do `Log.txt`; a escolha do dispositivo é feita em Settings > Audio por **mensagens de janela**
+    (`live_window.py`): `WM_COMMAND` do menu nativo abre o Settings, cliques por `PostMessage`, imagem por
+    `PrintWindow`. Sem mouse, teclado nem troca de foco. No Live: 1,7 s, 48000 / 512 / 25,7 ms.
+  - A lista aberta é uma janela própria, sem título, com 15 px por linha (a 100%); a altura confirma o nº de itens.
+  - O mesmo caminho pode mudar outras abas do Settings com o Live aberto (ideia para depois).
+  - Escalas acima de 100% (TV 4K) só em teste automático.
+  - **Nunca usar UI Automation/acessibilidade:** varrer a árvore derrubou o Live 12.2.2 em 30/12
+    (`AxVariantI.h:20`).
 ### Fase 3C: Organizar o browser (coleções, rótulos, pastas)
 
 Conferido em 30/11/2026, com o Live fechado e só leitura:
